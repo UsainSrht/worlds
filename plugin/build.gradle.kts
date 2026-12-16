@@ -65,6 +65,7 @@ paper {
                 "worlds.command.clone",
                 "worlds.command.create",
                 "worlds.command.delete",
+                "worlds.command.disk",
                 "worlds.command.gamerule",
                 "worlds.command.import",
                 "worlds.command.info",
@@ -110,6 +111,7 @@ paper {
         register("worlds.command.clone") { children = listOf("worlds.command") }
         register("worlds.command.create") { children = listOf("worlds.command") }
         register("worlds.command.delete") { children = listOf("worlds.command") }
+        register("worlds.command.disk") { children = listOf("worlds.command") }
         register("worlds.command.gamerule") { children = listOf("worlds.command") }
         register("worlds.command.import") { children = listOf("worlds.command") }
         register("worlds.command.info") { children = listOf("worlds.command") }

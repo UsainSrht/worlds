@@ -84,7 +84,7 @@ final class WorldInfoCommand extends SimpleCommand {
     private record InfoRow(String key, TagResolver... resolvers) {
     }
 
-    private long getSize(final Path path) throws IOException {
+    static long getSize(final Path path) throws IOException {
         final var size = new AtomicLong(0);
         Files.walkFileTree(path, new SimpleFileVisitor<>() {
             @Override
