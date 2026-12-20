@@ -203,12 +203,12 @@ class TrimScannerTest {
                 ChunkFacts.key(0, 0), new TrimOptions(6000, 0, false), CURRENT_VERSION, (d, t) -> {
                 });
         final var plan = scan.plan();
-        assertEquals(SPAWN, plan.categories().get(ChunkFacts.key(0, 0)));
-        assertEquals(POI, plan.categories().get(ChunkFacts.key(5, 0)));
-        assertEquals(PLUGIN, plan.categories().get(ChunkFacts.key(10, 0)));
-        assertEquals(BUILT, plan.categories().get(ChunkFacts.key(15, 0)));
-        assertEquals(TRIM, plan.categories().get(ChunkFacts.key(20, 0)));
-        assertEquals(TrimPlan.Category.FORCED, plan.categories().get(ChunkFacts.key(25, 0)));
+        assertEquals(SPAWN, plan.categoryAt(ChunkFacts.key(0, 0)));
+        assertEquals(POI, plan.categoryAt(ChunkFacts.key(5, 0)));
+        assertEquals(PLUGIN, plan.categoryAt(ChunkFacts.key(10, 0)));
+        assertEquals(BUILT, plan.categoryAt(ChunkFacts.key(15, 0)));
+        assertEquals(TRIM, plan.categoryAt(ChunkFacts.key(20, 0)));
+        assertEquals(TrimPlan.Category.FORCED, plan.categoryAt(ChunkFacts.key(25, 0)));
         assertEquals(1, plan.customPluginKeys().get("entity:MyEntityPluginTag"));
     }
 
@@ -262,7 +262,7 @@ class TrimScannerTest {
         final var scan = TrimScanner.scan(dim, temp.resolve("missing"), "minecraft:overworld",
                 null, new TrimOptions(6000, 0, false), CURRENT_VERSION, (d, t) -> {
                 });
-        assertEquals(TrimPlan.Category.ENTITY, scan.plan().categories().get(ChunkFacts.key(3, 3)));
+        assertEquals(TrimPlan.Category.ENTITY, scan.plan().categoryAt(ChunkFacts.key(3, 3)));
     }
 
     @Test
@@ -298,8 +298,8 @@ class TrimScannerTest {
         assertTrue(debug.entityTriggers().containsKey("entity:minecraft:armor_stand"));
 
         final var versions = TrimDebugCollector.dataVersionHistogram(scan);
-        assertEquals(2, versions.get(5000));
-        assertEquals(1, versions.get(4900));
+        assertEquals(2L, versions.get(5000));
+        assertEquals(1L, versions.get(4900));
 
         final var reportFile = temp.resolve("debug-report.txt");
         debug.writeReport(reportFile, "minecraft:overworld", scan, options, CURRENT_VERSION);
@@ -309,5 +309,21 @@ class TrimScannerTest {
         assertTrue(text.contains("entity:minecraft:armor_stand"));
         assertTrue(text.contains("Region Impact"));
         assertTrue(text.contains("DataVersion Histogram"));
+    }
+
+    @Test
+    void ignoresTransientItemArrowAndTraderLlamaTriggers() throws IOException {
+        final var cursor = new NbtCursor();
+        final var transientEntities = NbtBuilder.root().compounds("Entities",
+                e -> e.string("id", "minecraft:item").string("Paper.SpawnReason", "CUSTOM"),
+                e -> e.string("id", "minecraft:arrow").intArray("Owner", 1, 2, 3, 4),
+                e -> e.string("id", "minecraft:trader_llama").compound("leash", l -> l.intArray("pos", 0, 0, 0))
+        ).build();
+        assertFalse(ChunkFacts.readEntitiesStreaming(cursor, transientEntities, transientEntities.length).entityProtected());
+
+        final var realPet = NbtBuilder.root().compounds("Entities",
+                e -> e.string("id", "minecraft:trader_llama").string("CustomName", "Llamy")
+        ).build();
+        assertTrue(ChunkFacts.readEntitiesStreaming(cursor, realPet, realPet.length).entityProtected());
     }
 }

@@ -2,6 +2,7 @@ package net.thenextlvl.worlds.command;
 
 import com.mojang.brigadier.arguments.ArgumentType;
 import com.mojang.brigadier.arguments.IntegerArgumentType;
+import com.mojang.brigadier.arguments.StringArgumentType;
 import com.mojang.brigadier.builder.ArgumentBuilder;
 import com.mojang.brigadier.builder.RequiredArgumentBuilder;
 import com.mojang.brigadier.context.CommandContext;
@@ -25,6 +26,8 @@ import net.thenextlvl.worlds.trim.TrimDebugCollector;
 import net.thenextlvl.worlds.trim.TrimMapRenderer;
 import net.thenextlvl.worlds.trim.TrimOptions;
 import net.thenextlvl.worlds.trim.TrimPlan;
+import net.thenextlvl.worlds.trim.TrimPlanFile;
+import net.thenextlvl.worlds.trim.TrimResources;
 import net.thenextlvl.worlds.trim.TrimScanner;
 import org.bukkit.World;
 import org.bukkit.command.CommandSender;
@@ -78,9 +81,13 @@ final class WorldTrimCommand extends SimpleCommand {
         final var options = new LinkedHashMap<String, @Nullable ArgumentType<?>>();
         options.put("--inhabited", DurationArgumentType.duration(Duration.ofSeconds(1)));
         options.put("--margin", IntegerArgumentType.integer(0, 16));
+        options.put("--threads", IntegerArgumentType.integer(1, 64));
+        options.put("--region-radius", IntegerArgumentType.integer(1, 10000));
+        options.put("--plan", StringArgumentType.word());
         options.put("--all", null);
         options.put("--full-map", null);
         options.put("--debug", null);
+        options.put("--resume", null);
         options.put("--apply", null);
         options.put("--confirm", null);
         options.put("--schedule", null);
@@ -105,6 +112,10 @@ final class WorldTrimCommand extends SimpleCommand {
         );
         final var fullMap = parsed.contains("--full-map");
         final var debug = parsed.contains("--debug");
+        final var resume = parsed.contains("--resume");
+        final var threads = parsed.getArgument("--threads", Integer.class).orElse(0);
+        final var regionRadius = parsed.getArgument("--region-radius", Integer.class).orElse(0);
+        final var planName = parsed.getArgument("--plan", String.class).orElse(null);
         final var apply = parsed.contains("--apply");
         final var confirm = parsed.contains("--confirm");
         final var schedule = parsed.contains("--schedule");
@@ -121,8 +132,17 @@ final class WorldTrimCommand extends SimpleCommand {
                 plugin.bundle().sendMessage(sender, "world.trim.schedule-cancelled", placeholder);
                 return SINGLE_SUCCESS;
             }
+            if (planName != null) {
+                final var trimRoot = plugin.getDataPath().resolve("trim").toAbsolutePath().normalize();
+                final var resolvedPlan = trimRoot.resolve(planName).normalize();
+                if (!resolvedPlan.startsWith(trimRoot) || !java.nio.file.Files.isRegularFile(resolvedPlan)) {
+                    plugin.bundle().sendMessage(sender, "world.trim.plan-missing",
+                            Placeholder.parsed("name", planName));
+                    return 0;
+                }
+            }
             final var scheduled = plugin.getScheduler().schedule(new OperationScheduler.TrimOperation(
-                    world.key(), options.inhabitedTicks(), options.margin(), options.all(), backup
+                    world.key(), options.inhabitedTicks(), options.margin(), options.all(), backup, planName
             ));
             if (scheduled) plugin.bundle().sendMessage(sender, "world.trim.scheduled", placeholder);
             else CommandFailureHandler.handle(plugin, sender, new WorldOperationException(
@@ -165,10 +185,10 @@ final class WorldTrimCommand extends SimpleCommand {
             }
             plugin.getServer().getAsyncScheduler().runNow(plugin, task -> {
                 if (apply) {
-                    applyTrim(sender, world, worldPath, playerData, spawnChunk, options, dataVersion, backup, fullMap, debug);
+                    applyTrim(sender, world, worldPath, playerData, spawnChunk, options, dataVersion, backup, fullMap, debug, threads, regionRadius, resume);
                 } else {
                     try {
-                        scan(sender, world.key().asString(), worldPath, playerData, spawnChunk, options, dataVersion, fullMap, debug);
+                        scan(sender, world.key().asString(), worldPath, playerData, spawnChunk, options, dataVersion, fullMap, debug, threads, regionRadius, resume);
                     } finally {
                         ACTIVE.remove(world.key());
                     }
@@ -181,17 +201,24 @@ final class WorldTrimCommand extends SimpleCommand {
     private TrimScanner.@Nullable Scan scan(final CommandSender sender, final String key, final Path worldPath,
                                             final Path playerData, final long spawnChunk,
                                             final TrimOptions options, final int dataVersion,
-                                            final boolean fullMap, final boolean debugEnabled) {
+                                            final boolean fullMap, final boolean debugEnabled,
+                                            final int threads, final int regionRadius, final boolean resume) {
         final var placeholder = Placeholder.parsed("world", key);
         final var isPlayer = sender instanceof Player;
         final var bar = isPlayer ? BossBar.bossBar(Component.empty(), 0, BossBar.Color.GREEN, BossBar.Overlay.PROGRESS) : null;
         final var progress = progress(sender, placeholder, bar);
         if (bar != null) sender.showBossBar(bar);
 
+        final var safeName = key.replaceAll("[^a-zA-Z0-9._-]", "_");
+        final var trimDir = plugin.getDataPath().resolve("trim");
+        final var planPath = regionRadius == 0 ? trimDir.resolve(safeName + ".plan") : null;
+        final var checkpointPath = regionRadius == 0 ? trimDir.resolve(safeName + ".plan.part") : null;
+        final var config = new TrimScanner.ScanConfig(threads, regionRadius, checkpointPath, resume, planPath, false);
+
         final var collector = debugEnabled ? new TrimDebugCollector() : null;
         final TrimScanner.Scan scan;
         try {
-            scan = TrimScanner.scan(worldPath, playerData, key, spawnChunk, options, dataVersion, progress, collector);
+            scan = TrimScanner.scan(worldPath, playerData, key, spawnChunk, options, dataVersion, progress, collector, config);
         } catch (final IOException | RuntimeException e) {
             if (bar != null) sender.hideBossBar(bar);
             plugin.getComponentLogger().warn("Failed to scan {} for trimming", key, e);
@@ -200,12 +227,17 @@ final class WorldTrimCommand extends SimpleCommand {
         }
 
         if (bar != null) sender.hideBossBar(bar);
-        if (scan.chunks().isEmpty()) {
+        if (scan.totalChunks() == 0) {
             plugin.bundle().sendMessage(sender, "world.trim.empty", placeholder);
             return null;
         }
 
         reportScan(sender, key, placeholder, scan, options);
+        if (planPath != null) {
+            plugin.bundle().sendMessage(sender, "world.trim.plan-saved",
+                    Placeholder.parsed("path", planPath.toString()),
+                    Placeholder.parsed("name", planPath.getFileName().toString()));
+        }
         if (collector != null) reportDebug(sender, key, scan, options, dataVersion, collector);
         writeMap(sender, key, scan.plan(), fullMap);
         return scan;
@@ -264,7 +296,7 @@ final class WorldTrimCommand extends SimpleCommand {
 
         plugin.bundle().sendMessage(sender, "world.trim.header", placeholder);
         plugin.bundle().sendMessage(sender, "world.trim.scanned",
-                Placeholder.parsed("chunks", String.valueOf(scan.chunks().size())),
+                Placeholder.parsed("chunks", String.valueOf(scan.totalChunks())),
                 Placeholder.parsed("regions", String.valueOf(scan.regions())),
                 Placeholder.parsed("time", String.valueOf(scan.millis())),
                 Placeholder.parsed("speed", mbPerSec));
@@ -286,7 +318,7 @@ final class WorldTrimCommand extends SimpleCommand {
 
         plugin.bundle().sendMessage(sender, "world.trim.trim",
                 Placeholder.parsed("chunks", String.valueOf(plan.count(TrimPlan.Category.TRIM))),
-                Placeholder.parsed("size", WorldDiskCommand.format(plan.trimSectors() * 4096)));
+                Placeholder.parsed("size", WorldDiskCommand.format(plan.trimBytes())));
 
         if (!scan.unreadableSamples().isEmpty()) {
             plugin.getComponentLogger().warn("Sample unreadable chunks in {} ({} total): {}",
@@ -318,11 +350,12 @@ final class WorldTrimCommand extends SimpleCommand {
 
     private void applyTrim(final CommandSender sender, final World world, final Path worldPath,
                            final Path playerData, final long spawnChunk, final TrimOptions options,
-                           final int dataVersion, final boolean backup, final boolean fullMap, final boolean debug) {
+                           final int dataVersion, final boolean backup, final boolean fullMap, final boolean debug,
+                           final int threads, final int regionRadius, final boolean resume) {
         final var key = world.key();
         final var placeholder = Placeholder.parsed("world", key.asString());
 
-        final var scan = scan(sender, key.asString(), worldPath, playerData, spawnChunk, options, dataVersion, fullMap, debug);
+        final var scan = scan(sender, key.asString(), worldPath, playerData, spawnChunk, options, dataVersion, fullMap, debug, threads, regionRadius, resume);
         if (scan == null || scan.plan().count(TrimPlan.Category.TRIM) == 0) {
             if (scan != null) plugin.bundle().sendMessage(sender, "world.trim.nothing", placeholder);
             ACTIVE.remove(key);
@@ -362,9 +395,10 @@ final class WorldTrimCommand extends SimpleCommand {
                                 : null;
                         if (trimBar != null) sender.showBossBar(trimBar);
                         final var trimProgress = trimProgress(sender, placeholder, trimBar);
+                        final var writeThreads = threads > 0 ? threads : TrimResources.autoWriteThreads(false);
                         return CompletableFuture.supplyAsync(() -> {
                             try {
-                                return RegionWriter.trimDimension(worldPath, plan::shouldTrim, trimProgress);
+                                return RegionWriter.trimDimension(worldPath, plan::shouldTrim, writeThreads, trimProgress);
                             } catch (final IOException e) {
                                 throw new WorldOperationException(WorldOperationException.Reason.INTERNAL_ERROR, e).key(key);
                             } finally {
@@ -477,7 +511,9 @@ final class WorldTrimCommand extends SimpleCommand {
         final var name = key.replaceAll("[^a-zA-Z0-9._-]", "_") + "-" + FORMATTER.format(LocalDateTime.now()) + ".png";
         final Path file = plugin.getDataPath().resolve("trim").resolve(name);
         try {
-            final var rendered = TrimMapRenderer.render(plan.categories(), file, fullMap);
+            final var rendered = plan.table() != null
+                    ? TrimMapRenderer.render(plan.table(), file, fullMap)
+                    : TrimMapRenderer.render(plan.categories(), file, fullMap);
             if (!rendered.written()) return;
             plugin.bundle().sendMessage(sender, "world.trim.map", Placeholder.parsed("path", file.toString()));
             if (rendered.croppedOutliers() > 0) {

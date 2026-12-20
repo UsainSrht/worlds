@@ -28,11 +28,18 @@ import java.util.TreeSet;
 @NullMarked
 public record TrimPlan(Map<Long, Category> categories, Map<Category, Integer> counts,
                        long trimSectors, List<Warning> warnings,
-                       Map<String, Integer> customPluginKeys, Set<String> ignoredPluginKeys) {
+                       Map<String, Integer> customPluginKeys, Set<String> ignoredPluginKeys,
+                       @Nullable RegionTable table, long estimatedTrimBytes, long totalChunks) {
 
     public TrimPlan(final Map<Long, Category> categories, final Map<Category, Integer> counts,
                     final long trimSectors, final List<Warning> warnings) {
-        this(categories, counts, trimSectors, warnings, Map.of(), Set.of());
+        this(categories, counts, trimSectors, warnings, Map.of(), Set.of(), null, trimSectors * 4096L, categories.size());
+    }
+
+    public TrimPlan(final Map<Long, Category> categories, final Map<Category, Integer> counts,
+                    final long trimSectors, final List<Warning> warnings,
+                    final Map<String, Integer> customPluginKeys, final Set<String> ignoredPluginKeys) {
+        this(categories, counts, trimSectors, warnings, customPluginKeys, ignoredPluginKeys, null, trimSectors * 4096L, categories.size());
     }
 
     /**
@@ -94,11 +101,21 @@ public record TrimPlan(Map<Long, Category> categories, Map<Category, Integer> co
     }
 
     public int kept() {
-        return categories.size() - count(Category.TRIM);
+        return (int) Math.max(0, totalChunks - count(Category.TRIM));
     }
 
     public boolean shouldTrim(final long key) {
+        if (table != null) return table.shouldTrim(key);
         return categories.get(key) == Category.TRIM;
+    }
+
+    public @Nullable Category categoryAt(final long key) {
+        if (table != null) return table.categoryAt(ChunkFacts.keyX(key), ChunkFacts.keyZ(key));
+        return categories.get(key);
+    }
+
+    public long trimBytes() {
+        return estimatedTrimBytes > 0 ? estimatedTrimBytes : trimSectors * 4096L;
     }
 
     public static TrimPlan create(final Collection<ChunkFacts> chunks, final Set<Long> entityProtected,

@@ -8,6 +8,8 @@ import net.thenextlvl.nbt.tag.Tag;
 import net.thenextlvl.worlds.event.WorldActionScheduledEvent;
 import net.thenextlvl.worlds.trim.RegionWriter;
 import net.thenextlvl.worlds.trim.TrimOptions;
+import net.thenextlvl.worlds.trim.TrimPlanFile;
+import net.thenextlvl.worlds.trim.TrimResources;
 import net.thenextlvl.worlds.trim.TrimScanner;
 import org.jspecify.annotations.NullMarked;
 
@@ -162,54 +164,95 @@ final class SimpleOperationScheduler implements OperationScheduler {
             return;
         }
         try {
-            final var levelDir = plugin.getServer().getLevelDirectory();
-            final var playerData = TrimScanner.resolvePlayerData(levelDir);
-            final var spawnChunk = TrimScanner.readWorldSpawn(levelDir.resolve("level.dat"), trim.key().asString());
-            final var options = new TrimOptions(trim.inhabitedTicks(), trim.margin(), trim.all());
-            plugin.getComponentLogger().info("Scanning {} for scheduled trim...", trim.key());
-            final var scanStart = System.nanoTime();
-            final var scanStep = new java.util.concurrent.atomic.AtomicInteger();
-            final var scan = TrimScanner.scan(worldDir, playerData, trim.key().asString(), spawnChunk,
-                    options, plugin.handler().getDataVersion(), (done, total) -> {
-                        if (total <= 0) return;
-                        final var percent = (int) (done * 100 / total);
-                        final var step = percent / 10;
-                        if (step == 0 || step <= scanStep.get() || scanStep.accumulateAndGet(step, Math::max) != step) return;
-                        plugin.getComponentLogger().info("Scanning {} - {}% (ETA {})",
-                                trim.key(), step * 10, formatEta(done, total, System.nanoTime() - scanStart));
-                    });
-            if (scan.chunks().isEmpty()) {
-                plugin.getComponentLogger().info("Scheduled trim for {}: no chunks to scan", trim.key());
+            final var trimRoot = plugin.getDataPath().resolve("trim").toAbsolutePath().normalize();
+            final var requestedPlan = trim.planFile() != null && !trim.planFile().isBlank() ? trim.planFile() : null;
+            final var savedPlanPath = requestedPlan != null ? trimRoot.resolve(requestedPlan).normalize() : null;
+            if (savedPlanPath != null && !savedPlanPath.startsWith(trimRoot)) {
+                plugin.getComponentLogger().error("Refusing scheduled trim for {}: plan path '{}' escapes trim directory", trim.key(), requestedPlan);
                 return;
             }
-            final var plan = scan.plan();
-            final var trimCount = plan.count(net.thenextlvl.worlds.trim.TrimPlan.Category.TRIM);
-            if (trimCount == 0) {
-                plugin.getComponentLogger().info("Scheduled trim for {}: nothing to trim", trim.key());
+            if (savedPlanPath != null && !Files.isRegularFile(savedPlanPath)) {
+                plugin.getComponentLogger().error("Skipping scheduled trim for {}: requested plan '{}' not found (not falling back to full scan)", trim.key(), savedPlanPath);
                 return;
             }
-            if (trim.backup() && plugin.getBackupProvider() instanceof final SimpleBackupProvider simple) {
-                plugin.getComponentLogger().info("Creating backup before trimming {}...", trim.key());
-                final var backup = simple.backupNow(trim.key(), worldDir, null);
-                plugin.getComponentLogger().info("Created backup '{}' before trimming {}", backup.name(), trim.key());
+            final var writeThreads = TrimResources.autoWriteThreads(false);
+
+            final RegionWriter.Result result;
+            if (savedPlanPath != null) {
+                plugin.getComponentLogger().info("Loading saved trim plan {} for {}...", savedPlanPath.getFileName(), trim.key());
+                final var savedPlan = TrimPlanFile.read(savedPlanPath);
+                if (savedPlan.totalTrimChunks() == 0) {
+                    plugin.getComponentLogger().info("Scheduled trim for {}: saved plan has nothing to trim", trim.key());
+                    return;
+                }
+                if (trim.backup() && plugin.getBackupProvider() instanceof final SimpleBackupProvider simple) {
+                    plugin.getComponentLogger().info("Creating backup before trimming {}...", trim.key());
+                    final var backup = simple.backupNow(trim.key(), worldDir, null);
+                    plugin.getComponentLogger().info("Created backup '{}' before trimming {}", backup.name(), trim.key());
+                }
+                plugin.getComponentLogger().info("Trimming {} from plan ({} chunks queued, {} threads)...",
+                        trim.key(), savedPlan.totalTrimChunks(), writeThreads);
+                final var trimStart = System.nanoTime();
+                final var trimStep = new java.util.concurrent.atomic.AtomicInteger();
+                result = RegionWriter.trimWithPlan(worldDir, savedPlan, writeThreads, (done, total, removed, freed) -> {
+                    if (total <= 0) return;
+                    final var percent = (int) (done * 100L / total);
+                    final var step = percent / 10;
+                    if (step == 0 || step <= trimStep.get() || trimStep.accumulateAndGet(step, Math::max) != step) return;
+                    plugin.getComponentLogger().info("Trimming {} - {}% ({}/{} regions, removed {} chunks, freed {}, ETA {})",
+                            trim.key(), step * 10, done, total, removed, RegionWriter.formatBytes(freed),
+                            formatEta(done, total, System.nanoTime() - trimStart));
+                });
+            } else {
+                final var levelDir = plugin.getServer().getLevelDirectory();
+                final var playerData = TrimScanner.resolvePlayerData(levelDir);
+                final var spawnChunk = TrimScanner.readWorldSpawn(levelDir.resolve("level.dat"), trim.key().asString());
+                final var options = new TrimOptions(trim.inhabitedTicks(), trim.margin(), trim.all());
+                plugin.getComponentLogger().info("Scanning {} for scheduled trim...", trim.key());
+                final var scanStart = System.nanoTime();
+                final var scanStep = new java.util.concurrent.atomic.AtomicInteger();
+                final var scan = TrimScanner.scan(worldDir, playerData, trim.key().asString(), spawnChunk,
+                        options, plugin.handler().getDataVersion(), (done, total) -> {
+                            if (total <= 0) return;
+                            final var percent = (int) (done * 100L / total);
+                            final var step = percent / 10;
+                            if (step == 0 || step <= scanStep.get() || scanStep.accumulateAndGet(step, Math::max) != step) return;
+                            plugin.getComponentLogger().info("Scanning {} - {}% (ETA {})",
+                                    trim.key(), step * 10, formatEta(done, total, System.nanoTime() - scanStart));
+                        });
+                if (scan.totalChunks() == 0) {
+                    plugin.getComponentLogger().info("Scheduled trim for {}: no chunks to scan", trim.key());
+                    return;
+                }
+                final var plan = scan.plan();
+                final var trimCount = plan.count(net.thenextlvl.worlds.trim.TrimPlan.Category.TRIM);
+                if (trimCount == 0) {
+                    plugin.getComponentLogger().info("Scheduled trim for {}: nothing to trim", trim.key());
+                    return;
+                }
+                if (trim.backup() && plugin.getBackupProvider() instanceof final SimpleBackupProvider simple) {
+                    plugin.getComponentLogger().info("Creating backup before trimming {}...", trim.key());
+                    final var backup = simple.backupNow(trim.key(), worldDir, null);
+                    plugin.getComponentLogger().info("Created backup '{}' before trimming {}", backup.name(), trim.key());
+                }
+                plugin.getComponentLogger().info("Trimming {} ({} chunks queued, est. {}, {} threads)...",
+                        trim.key(), trimCount, RegionWriter.formatBytes(plan.trimBytes()), writeThreads);
+                final var trimStart = System.nanoTime();
+                final var trimStep = new java.util.concurrent.atomic.AtomicInteger();
+                result = RegionWriter.trimDimension(worldDir, plan::shouldTrim, writeThreads, (done, total, removed, freed) -> {
+                    if (total <= 0) return;
+                    final var percent = (int) (done * 100L / total);
+                    final var step = percent / 10;
+                    if (step == 0 || step <= trimStep.get() || trimStep.accumulateAndGet(step, Math::max) != step) return;
+                    plugin.getComponentLogger().info("Trimming {} - {}% ({}/{} regions, removed {} chunks, freed {}, ETA {})",
+                            trim.key(), step * 10, done, total, removed, RegionWriter.formatBytes(freed),
+                            formatEta(done, total, System.nanoTime() - trimStart));
+                });
             }
-            plugin.getComponentLogger().info("Trimming {} ({} chunks queued, est. {})...",
-                    trim.key(), trimCount, RegionWriter.formatBytes(plan.trimSectors() * 4096L));
-            final var trimStart = System.nanoTime();
-            final var trimStep = new java.util.concurrent.atomic.AtomicInteger();
-            final var result = RegionWriter.trimDimension(worldDir, plan::shouldTrim, (done, total, removed, freed) -> {
-                if (total <= 0) return;
-                final var percent = (int) (done * 100 / total);
-                final var step = percent / 10;
-                if (step == 0 || step <= trimStep.get() || trimStep.accumulateAndGet(step, Math::max) != step) return;
-                plugin.getComponentLogger().info("Trimming {} - {}% ({}/{} regions, removed {} chunks, freed {}, ETA {})",
-                        trim.key(), step * 10, done, total, removed, RegionWriter.formatBytes(freed),
-                        formatEta(done, total, System.nanoTime() - trimStart));
-            });
             plugin.getComponentLogger().info(
-                    "Trimmed {}: removed {} chunks across {} regions ({} deleted), freed {}",
+                    "Trimmed {}: removed {} chunks across {} regions ({} deleted, {} skipped modified), freed {}",
                     trim.key(), result.chunksRemoved(), result.regionsTouched(), result.regionsDeleted(),
-                    RegionWriter.formatBytes(result.bytesFreed())
+                    result.regionsSkippedModified(), RegionWriter.formatBytes(result.bytesFreed())
             );
         } catch (final Exception e) {
             plugin.getComponentLogger().error("Failed to run scheduled trim for {}", trim.key(), e);
@@ -248,7 +291,8 @@ final class SimpleOperationScheduler implements OperationScheduler {
                     tag.optional("inhabitedTicks").map(Tag::getAsLong).orElse(TrimOptions.DEFAULT_INHABITED_TICKS),
                     tag.optional("margin").map(Tag::getAsInt).orElse(TrimOptions.DEFAULT_MARGIN),
                     tag.optional("all").map(Tag::getAsBoolean).orElse(false),
-                    tag.optional("backup").map(Tag::getAsBoolean).orElse(true)
+                    tag.optional("backup").map(Tag::getAsBoolean).orElse(true),
+                    tag.optional("planFile").map(Tag::getAsString).orElse(null)
             );
         };
     }
@@ -258,11 +302,16 @@ final class SimpleOperationScheduler implements OperationScheduler {
         switch (operation) {
             case final RegenerateOperation regenerate -> builder.put("seed", regenerate.seed());
             case final BackupRestoreOperation restore -> builder.put("backup", restore.backup());
-            case final TrimOperation trim -> builder
-                    .put("inhabitedTicks", trim.inhabitedTicks())
-                    .put("margin", trim.margin())
-                    .put("all", trim.all())
-                    .put("backup", trim.backup());
+            case final TrimOperation trim -> {
+                builder
+                        .put("inhabitedTicks", trim.inhabitedTicks())
+                        .put("margin", trim.margin())
+                        .put("all", trim.all())
+                        .put("backup", trim.backup());
+                if (trim.planFile() != null && !trim.planFile().isBlank()) {
+                    builder.put("planFile", trim.planFile());
+                }
+            }
             case final DeleteOperation ignored -> {
             }
         }

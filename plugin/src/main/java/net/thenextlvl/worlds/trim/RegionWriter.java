@@ -1,6 +1,7 @@
 package net.thenextlvl.worlds.trim;
 
 import org.jspecify.annotations.NullMarked;
+import org.jspecify.annotations.Nullable;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
@@ -27,8 +28,14 @@ public final class RegionWriter {
     private RegionWriter() {
     }
 
-    public record Result(int regionsTouched, int regionsDeleted, int chunksRemoved, int externalDeleted, long bytesFreed) {
-        public static final Result EMPTY = new Result(0, 0, 0, 0, 0);
+    public record Result(int regionsTouched, int regionsDeleted, int chunksRemoved, int externalDeleted,
+                         long bytesFreed, int regionsSkippedModified) {
+        public static final Result EMPTY = new Result(0, 0, 0, 0, 0, 0);
+
+        public Result(final int regionsTouched, final int regionsDeleted, final int chunksRemoved,
+                      final int externalDeleted, final long bytesFreed) {
+            this(regionsTouched, regionsDeleted, chunksRemoved, externalDeleted, bytesFreed, 0);
+        }
 
         public Result add(final Result other) {
             return new Result(
@@ -36,7 +43,8 @@ public final class RegionWriter {
                     regionsDeleted + other.regionsDeleted,
                     chunksRemoved + other.chunksRemoved,
                     externalDeleted + other.externalDeleted,
-                    bytesFreed + other.bytesFreed
+                    bytesFreed + other.bytesFreed,
+                    regionsSkippedModified + other.regionsSkippedModified
             );
         }
     }
@@ -56,7 +64,7 @@ public final class RegionWriter {
      * Applies {@code shouldTrim} across {@code region}, {@code entities}, and {@code poi} folders.
      */
     public static Result trimDimension(final Path dimension, final LongPredicate shouldTrim) throws IOException {
-        return trimDimension(dimension, shouldTrim, Progress.NONE);
+        return trimDimension(dimension, shouldTrim, 1, Progress.NONE);
     }
 
     /**
@@ -65,22 +73,130 @@ public final class RegionWriter {
      */
     public static Result trimDimension(final Path dimension, final LongPredicate shouldTrim,
                                        final Progress progress) throws IOException {
+        return trimDimension(dimension, shouldTrim, TrimResources.autoWriteThreads(false), progress);
+    }
+
+    /**
+     * Applies {@code shouldTrim} in parallel across {@code threads} workers.
+     * Cleans up any stale {@code .trim.tmp} files left over from interrupted runs.
+     */
+    public static Result trimDimension(final Path dimension, final LongPredicate shouldTrim,
+                                       final int threads, final Progress progress) throws IOException {
+        return trimDimensionInternal(dimension, shouldTrim, null, threads, progress);
+    }
+
+    /**
+     * Applies a saved {@link TrimPlanFile.SavedPlan}, skipping any region file whose
+     * {@code lastModified} timestamp changed after the plan was created (safety guarantee).
+     */
+    public static Result trimWithPlan(final Path dimension, final TrimPlanFile.SavedPlan plan,
+                                      final int threads, final Progress progress) throws IOException {
+        return trimDimensionInternal(dimension, plan::shouldTrim, plan, threads, progress);
+    }
+
+    private static Result trimDimensionInternal(final Path dimension,
+                                                final LongPredicate shouldTrim,
+                                                final TrimPlanFile.@Nullable SavedPlan plan,
+                                                final int requestedThreads,
+                                                final Progress progress) throws IOException {
         final var allFiles = new ArrayList<Path>();
+        final var skipModified = new java.util.concurrent.atomic.AtomicInteger();
+        final var modifiedRegions = java.util.concurrent.ConcurrentHashMap.<Long>newKeySet();
+
+        // First collect region/ files and check timestamps if applying a saved plan
         for (final var folderName : List.of("region", "entities", "poi")) {
             final var folder = dimension.resolve(folderName);
             if (!Files.isDirectory(folder)) continue;
             try (final Stream<Path> stream = Files.list(folder)) {
-                stream.filter(path -> RegionReader.parseName(path) != null).forEach(allFiles::add);
+                stream.forEach(path -> {
+                    final var name = path.getFileName().toString();
+                    if (name.endsWith(".trim.tmp")) {
+                        try {
+                            Files.deleteIfExists(path);
+                        } catch (final IOException ignored) {
+                        }
+                        return;
+                    }
+                    final var coords = RegionReader.parseName(path);
+                    if (coords == null) return;
+                    if (plan != null) {
+                        final var rkey = ChunkFacts.key(coords[0], coords[1]);
+                        if (!plan.regions().containsKey(rkey)) return;
+                        if (folderName.equals("region")) {
+                            try {
+                                final var currentMod = Files.getLastModifiedTime(path).toMillis();
+                                if (!plan.isRegionUnmodified(coords[0], coords[1], currentMod)) {
+                                    modifiedRegions.add(rkey);
+                                    skipModified.incrementAndGet();
+                                    return;
+                                }
+                            } catch (final IOException e) {
+                                modifiedRegions.add(rkey);
+                                skipModified.incrementAndGet();
+                                return;
+                            }
+                        } else if (modifiedRegions.contains(rkey)) {
+                            return;
+                        }
+                    }
+                    allFiles.add(path);
+                });
             }
         }
+
         final var totalFiles = allFiles.size();
-        var total = Result.EMPTY;
         progress.update(0, totalFiles, 0, 0);
-        for (var i = 0; i < totalFiles; i++) {
-            total = total.add(trimRegion(allFiles.get(i), shouldTrim));
-            progress.update(i + 1, totalFiles, total.chunksRemoved(), total.bytesFreed());
+        if (totalFiles == 0) {
+            return new Result(0, 0, 0, 0, 0, skipModified.get());
         }
-        return total;
+
+        final var workers = Math.max(1, Math.min(requestedThreads, totalFiles));
+        final var touched = new java.util.concurrent.atomic.AtomicInteger();
+        final var deleted = new java.util.concurrent.atomic.AtomicInteger();
+        final var removed = new java.util.concurrent.atomic.AtomicInteger();
+        final var extDeleted = new java.util.concurrent.atomic.AtomicInteger();
+        final var freed = new java.util.concurrent.atomic.AtomicLong();
+        final var done = new java.util.concurrent.atomic.AtomicInteger();
+
+        if (workers == 1) {
+            for (final var file : allFiles) {
+                final var r = trimRegion(file, shouldTrim);
+                touched.addAndGet(r.regionsTouched());
+                deleted.addAndGet(r.regionsDeleted());
+                removed.addAndGet(r.chunksRemoved());
+                extDeleted.addAndGet(r.externalDeleted());
+                freed.addAndGet(r.bytesFreed());
+                progress.update(done.incrementAndGet(), totalFiles, removed.get(), freed.get());
+            }
+        } else {
+            final var executor = java.util.concurrent.Executors.newFixedThreadPool(workers);
+            try {
+                final var tasks = new ArrayList<java.util.concurrent.Callable<Void>>(totalFiles);
+                for (final var file : allFiles) {
+                    tasks.add(() -> {
+                        final var r = trimRegion(file, shouldTrim);
+                        touched.addAndGet(r.regionsTouched());
+                        deleted.addAndGet(r.regionsDeleted());
+                        removed.addAndGet(r.chunksRemoved());
+                        extDeleted.addAndGet(r.externalDeleted());
+                        freed.addAndGet(r.bytesFreed());
+                        progress.update(done.incrementAndGet(), totalFiles, removed.get(), freed.get());
+                        return null;
+                    });
+                }
+                for (final var future : executor.invokeAll(tasks)) future.get();
+            } catch (final InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IOException("Interrupted while trimming", e);
+            } catch (final java.util.concurrent.ExecutionException e) {
+                if (e.getCause() instanceof final IOException io) throw io;
+                throw new IOException("Failed to trim region", e.getCause());
+            } finally {
+                executor.shutdownNow();
+            }
+        }
+
+        return new Result(touched.get(), deleted.get(), removed.get(), extDeleted.get(), freed.get(), skipModified.get());
     }
 
     public static String formatBytes(final long bytes) {

@@ -99,6 +99,13 @@ public record ChunkFacts(int x, int z, int sectors, boolean readable, int dataVe
             "leash_knot"
     );
 
+    private static final Set<String> PROJECTILE_ENTITIES = Set.of(
+            "arrow", "spectral_arrow", "trident", "snowball", "egg", "ender_pearl",
+            "experience_bottle", "potion", "splash_potion", "lingering_potion",
+            "fireball", "small_fireball", "dragon_fireball", "wither_skull",
+            "shulker_bullet", "llama_spit", "wind_charge", "breeze_wind_charge", "fishing_bobber"
+    );
+
     private static final Set<String> PROTECTED_POI_TYPES = Set.of(
             "minecraft:lodestone", "minecraft:nether_portal"
     );
@@ -490,20 +497,26 @@ public record ChunkFacts(int x, int z, int sectors, boolean readable, int dataVe
                     }
                 }
 
+                final var strippedId = id != null ? stripNamespace(id) : "";
+                final var ignoreOwner = PROJECTILE_ENTITIES.contains(strippedId);
+                final var ignoreLeash = strippedId.equals("trader_llama");
+                final var ignoreCustomReason = strippedId.equals("item");
+
                 if (hasName) {
                     protectedEntity = true;
                     if (debug != null) debug.recordEntityTrigger("named:" + (id != null ? id : "unknown"), chunkX, chunkZ);
-                } else if (hasOwner) {
+                } else if (hasOwner && !ignoreOwner) {
                     protectedEntity = true;
                     if (debug != null) debug.recordEntityTrigger("owner:" + (id != null ? id : "unknown"), chunkX, chunkZ);
-                } else if (hasLeash) {
+                } else if (hasLeash && !ignoreLeash) {
                     protectedEntity = true;
                     if (debug != null) debug.recordEntityTrigger("leash:" + (id != null ? id : "unknown"), chunkX, chunkZ);
-                } else if (spawnReason != null && PLAYER_SPAWN_REASONS.contains(spawnReason)) {
+                } else if (spawnReason != null && PLAYER_SPAWN_REASONS.contains(spawnReason)
+                        && !(ignoreCustomReason && spawnReason.equals("CUSTOM"))) {
                     protectedEntity = true;
                     if (debug != null) debug.recordEntityTrigger("reason:" + spawnReason + ":" + (id != null ? id : "unknown"), chunkX, chunkZ);
                 } else if (id != null) {
-                    final var name = stripNamespace(id);
+                    final var name = strippedId;
                     if (BUILT_ENTITIES.contains(name) || name.endsWith("_boat") || name.endsWith("_raft")) {
                         protectedEntity = true;
                         if (debug != null) debug.recordEntityTrigger("entity:" + id, chunkX, chunkZ);
@@ -728,15 +741,17 @@ public record ChunkFacts(int x, int z, int sectors, boolean readable, int dataVe
         for (final var entry : Nbt.list(root.get("Entities"))) {
             final var entity = Nbt.compound(entry);
             if (entity == null) continue;
-            if (hasName(entity) || entity.containsKey("Owner") || entity.containsKey("OwnerUUID")
-                    || entity.containsKey("leash") || entity.containsKey("Leash")) return true;
+            final var id = Nbt.string(entity.get("id"));
+            final var name = id != null ? stripNamespace(id) : "";
+            if (hasName(entity)) return true;
+            if ((entity.containsKey("Owner") || entity.containsKey("OwnerUUID")) && !PROJECTILE_ENTITIES.contains(name)) return true;
+            if ((entity.containsKey("leash") || entity.containsKey("Leash")) && !name.equals("trader_llama")) return true;
 
             final var reason = Nbt.string(entity.get("Paper.SpawnReason"));
-            if (reason != null && PLAYER_SPAWN_REASONS.contains(reason)) return true;
+            if (reason != null && PLAYER_SPAWN_REASONS.contains(reason)
+                    && !(name.equals("item") && reason.equals("CUSTOM"))) return true;
 
-            final var id = Nbt.string(entity.get("id"));
             if (id == null) continue;
-            final var name = stripNamespace(id);
             if (BUILT_ENTITIES.contains(name) || name.endsWith("_boat") || name.endsWith("_raft")) return true;
             if (name.equals("item_frame") || name.equals("glow_item_frame")) {
                 // end ships generate with an elytra in a frame

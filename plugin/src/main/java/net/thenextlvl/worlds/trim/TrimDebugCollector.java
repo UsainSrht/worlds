@@ -69,7 +69,17 @@ public final class TrimDebugCollector {
     private final AtomicInteger secondarySkipped = new AtomicInteger();
     private final AtomicInteger entitiesScanned = new AtomicInteger();
     private final AtomicInteger poisScanned = new AtomicInteger();
+    private final ConcurrentHashMap<Integer, LongAdder> dataVersions = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<Long, Long> regionSizes = new ConcurrentHashMap<>();
     private volatile @Nullable Long spawnChunk;
+
+    public void recordDataVersion(final int dataVersion) {
+        dataVersions.computeIfAbsent(dataVersion, ignored -> new LongAdder()).increment();
+    }
+
+    public void recordRegionSize(final int regionX, final int regionZ, final long bytes) {
+        regionSizes.put(ChunkFacts.key(regionX, regionZ), bytes);
+    }
 
     public void recordPluginTag(final String tag, final int chunkX, final int chunkZ) {
         pluginTags.computeIfAbsent(tag, ignored -> new Bucket()).record(chunkX, chunkZ);
@@ -144,6 +154,37 @@ public final class TrimDebugCollector {
 
     public static RegionImpact analyzeRegions(final TrimScanner.Scan scan) {
         final var plan = scan.plan();
+        final var table = plan.table();
+        if (table != null) {
+            final var entries = new ArrayList<RegionEntry>();
+            final var counters = new int[3]; // untouched, compacted, deleted
+            final var totalRegions = new int[1];
+            table.forEachRegion((rkey, data) -> {
+                totalRegions[0]++;
+                final var cats = data.rawCategories();
+                var total = 0;
+                var trim = 0;
+                for (var i = 0; i < RegionTable.CHUNKS_PER_REGION; i++) {
+                    final var code = cats[i] & 0x3F;
+                    if (code != 0) {
+                        total++;
+                        if (code == TrimPlan.Category.TRIM.ordinal() + 1) trim++;
+                    }
+                }
+                if (trim == 0) counters[0]++;
+                else if (trim == total) counters[2]++;
+                else counters[1]++;
+                if (trim > 0 && total > 0) {
+                    final var fileBytes = scan.regionSizes().getOrDefault(rkey, total * 4096L);
+                    final var trimBytes = trim == total ? fileBytes : (fileBytes * trim) / total;
+                    entries.add(new RegionEntry(ChunkFacts.keyX(rkey), ChunkFacts.keyZ(rkey), total, trim, trimBytes));
+                }
+            });
+            entries.sort(Comparator.comparingLong(RegionEntry::trimBytes).reversed());
+            return new RegionImpact(totalRegions[0], counters[0], counters[1], counters[2],
+                    entries.subList(0, Math.min(MAX_TOP_REGIONS, entries.size())));
+        }
+
         final var totalByRegion = new HashMap<Long, Integer>();
         final var trimByRegion = new HashMap<Long, Integer>();
         final var bytesByRegion = new HashMap<Long, Long>();
@@ -180,10 +221,14 @@ public final class TrimDebugCollector {
                 entries.subList(0, Math.min(MAX_TOP_REGIONS, entries.size())));
     }
 
-    public static Map<Integer, Integer> dataVersionHistogram(final TrimScanner.Scan scan) {
-        final var versions = new TreeMap<Integer, Integer>(Comparator.reverseOrder());
+    public static Map<Integer, Long> dataVersionHistogram(final TrimScanner.Scan scan) {
+        final var versions = new TreeMap<Integer, Long>(Comparator.reverseOrder());
+        if (!scan.dataVersions().isEmpty()) {
+            versions.putAll(scan.dataVersions());
+            return versions;
+        }
         for (final var chunk : scan.chunks()) {
-            if (chunk.readable()) versions.merge(chunk.dataVersion(), 1, Integer::sum);
+            if (chunk.readable()) versions.merge(chunk.dataVersion(), 1L, Long::sum);
         }
         return versions;
     }
@@ -192,7 +237,7 @@ public final class TrimDebugCollector {
                             final TrimOptions options, final int currentDataVersion) throws IOException {
         final var sb = new StringBuilder(8192);
         final var plan = scan.plan();
-        final var totalChunks = scan.chunks().size();
+        final var totalChunks = scan.totalChunks();
         final var impact = analyzeRegions(scan);
         final var versions = dataVersionHistogram(scan);
 
@@ -236,7 +281,7 @@ public final class TrimDebugCollector {
             final var pct = totalChunks > 0 ? (c * 100d / totalChunks) : 0d;
             sb.append(String.format(Locale.ROOT, "  %-12s %8d  (%5.2f%%)\n", category.name(), c, pct));
         }
-        sb.append("Estimated trim size: ").append(formatBytes(plan.trimSectors() * 4096L)).append('\n');
+        sb.append("Estimated trim size: ").append(formatBytes(plan.trimBytes())).append('\n');
 
         sb.append("\n--- Region Impact ---\n");
         sb.append("  Total regions: ").append(impact.totalRegions())
@@ -283,16 +328,34 @@ public final class TrimDebugCollector {
         }
 
         sb.append("\n--- Sample TRIM Chunks ---\n");
-        final var seenRegions = new java.util.HashSet<Long>();
-        var samples = 0;
-        for (final var chunk : scan.chunks()) {
-            if (!plan.shouldTrim(chunk.key())) continue;
-            final var rkey = ChunkFacts.key(Math.floorDiv(chunk.x(), 32), Math.floorDiv(chunk.z(), 32));
-            if (!seenRegions.add(rkey) && samples < MAX_TRIM_SAMPLES / 2) continue;
-            sb.append(String.format(Locale.ROOT, "  %s  dv=%d  inhabited=%dt  sectors=%d  blending=%s\n",
-                    formatCoord(chunk.x(), chunk.z()), chunk.dataVersion(), chunk.inhabitedTime(),
-                    chunk.sectors(), chunk.blending()));
-            if (++samples >= MAX_TRIM_SAMPLES) break;
+        final var table = plan.table();
+        if (table != null) {
+            final var samples = new int[1];
+            table.forEachRegion((rkey, data) -> {
+                if (samples[0] >= MAX_TRIM_SAMPLES) return;
+                final var baseX = ChunkFacts.keyX(rkey) << 5;
+                final var baseZ = ChunkFacts.keyZ(rkey) << 5;
+                final var cats = data.rawCategories();
+                for (var i = 0; i < RegionTable.CHUNKS_PER_REGION; i++) {
+                    if ((cats[i] & 0x3F) == TrimPlan.Category.TRIM.ordinal() + 1) {
+                        sb.append("  ").append(formatCoord(baseX + (i & 31), baseZ + (i >> 5))).append('\n');
+                        samples[0]++;
+                        break; // one sample per distinct region
+                    }
+                }
+            });
+        } else {
+            final var seenRegions = new java.util.HashSet<Long>();
+            var samples = 0;
+            for (final var chunk : scan.chunks()) {
+                if (!plan.shouldTrim(chunk.key())) continue;
+                final var rkey = ChunkFacts.key(Math.floorDiv(chunk.x(), 32), Math.floorDiv(chunk.z(), 32));
+                if (!seenRegions.add(rkey) && samples < MAX_TRIM_SAMPLES / 2) continue;
+                sb.append(String.format(Locale.ROOT, "  %s  dv=%d  inhabited=%dt  sectors=%d  blending=%s\n",
+                        formatCoord(chunk.x(), chunk.z()), chunk.dataVersion(), chunk.inhabitedTime(),
+                        chunk.sectors(), chunk.blending()));
+                if (++samples >= MAX_TRIM_SAMPLES) break;
+            }
         }
 
         if (output.getParent() != null) Files.createDirectories(output.getParent());

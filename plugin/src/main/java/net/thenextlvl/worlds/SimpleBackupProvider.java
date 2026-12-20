@@ -154,6 +154,21 @@ public class SimpleBackupProvider implements BackupProvider {
         if (name != null && Files.isRegularFile(backupPath)) {
             throw new WorldOperationException(WorldOperationException.Reason.BACKUP_NAME_EXISTS).backup(name);
         }
+        try {
+            final var store = Files.getFileStore(folder);
+            final var usable = store.getUsableSpace();
+            final var estimated = estimateDirectorySize(worldDirectory);
+            // require at least half the uncompressed size (zip typically compresses ~30-60%) plus 256 MB headroom
+            final var required = (estimated / 2) + (256L * 1024L * 1024L);
+            if (usable > 0 && usable < required) {
+                throw new WorldOperationException(
+                        WorldOperationException.Reason.BACKUP_WRITE_FAILED,
+                        new IOException("Insufficient disk space for backup: " + usable + " bytes free, need ~" + required)
+                ).key(key).path(backupPath);
+            }
+        } catch (final IOException ignored) {
+            // fall through and let the write itself handle filesystem limitations
+        }
         try (final var output = new ZipOutputStream(new BufferedOutputStream(Files.newOutputStream(
                 backupPath, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE
         )))) {
@@ -170,6 +185,11 @@ public class SimpleBackupProvider implements BackupProvider {
                 }
             });
         } catch (final IOException e) {
+            try {
+                Files.deleteIfExists(backupPath);
+            } catch (final IOException suppressed) {
+                e.addSuppressed(suppressed);
+            }
             final var backup = name != null ? name : fileName.substring(0, fileName.length() - 4);
             throw new WorldOperationException(
                     WorldOperationException.Reason.BACKUP_WRITE_FAILED, e
@@ -277,6 +297,18 @@ public class SimpleBackupProvider implements BackupProvider {
             throw new IOException("Zip entry outside target dir: " + entry.getName());
         }
         return target;
+    }
+
+    private static long estimateDirectorySize(final Path root) throws IOException {
+        final var total = new java.util.concurrent.atomic.AtomicLong();
+        Files.walkFileTree(root, new SimpleFileVisitor<>() {
+            @Override
+            public FileVisitResult visitFile(final Path file, final BasicFileAttributes attrs) {
+                if (!file.endsWith("session.lock")) total.addAndGet(attrs.size());
+                return FileVisitResult.CONTINUE;
+            }
+        });
+        return total.get();
     }
 
     private static void deleteRecursively(final Path path) throws IOException {
