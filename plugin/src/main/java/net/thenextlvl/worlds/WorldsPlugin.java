@@ -113,7 +113,7 @@ public final class WorldsPlugin extends JavaPlugin implements PluginAccess, Worl
             return new net.thenextlvl.worlds.versions.v26_2.SimpleVersionHandler(this);
         } else if ("26.3".equals(s)) {
             return new net.thenextlvl.worlds.versions.v26_3.SimpleVersionHandler(this);
-        } else if ("26.4".equals(s)) {
+        } else if ("26.4".equals(s) || "26.4.1".equals(s)) {
             return new net.thenextlvl.worlds.versions.v26_4.SimpleVersionHandler(this);
         }
         throw new IllegalStateException("No implementation found for version: " + s + ", check for an update.");
