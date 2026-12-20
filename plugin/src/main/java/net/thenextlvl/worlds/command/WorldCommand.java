@@ -44,6 +44,7 @@ public final class WorldCommand extends BrigadierCommand {
                 .then(WorldSetSpawnCommand.create(plugin))
                 .then(WorldSpawnCommand.create(plugin))
                 .then(WorldTeleportCommand.create(plugin))
+                .then(WorldTrimCommand.create(plugin))
                 .then(WorldUnloadCommand.create(plugin))
                 .build();
     }

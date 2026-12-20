@@ -80,6 +80,8 @@ paper {
                 "worlds.command.setspawn",
                 "worlds.command.spawn",
                 "worlds.command.teleport",
+                "worlds.command.trim",
+                "worlds.command.trim.apply",
                 "worlds.command.unload"
             )
         }
@@ -126,6 +128,8 @@ paper {
         register("worlds.command.setspawn") { children = listOf("worlds.command", "minecraft.command.setworldspawn") }
         register("worlds.command.spawn") { children = listOf("worlds.command") }
         register("worlds.command.teleport") { children = listOf("worlds.command") }
+        register("worlds.command.trim") { children = listOf("worlds.command") }
+        register("worlds.command.trim.apply") { children = listOf("worlds.command.trim") }
         register("worlds.command.unload") { children = listOf("worlds.command") }
     }
 }

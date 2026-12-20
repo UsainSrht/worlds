@@ -84,6 +84,13 @@ public final class WorldActionScheduledEvent extends Event implements Cancellabl
          * @see WorldBackupRestoreEvent
          * @since 4.0.0
          */
-        RESTORE_BACKUP
+        RESTORE_BACKUP,
+        /**
+         * This action is used to schedule trimming unused chunks of a {@link World}.
+         *
+         * @see WorldTrimEvent
+         * @since 4.6.0
+         */
+        TRIM
     }
 }

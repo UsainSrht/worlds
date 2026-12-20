@@ -155,7 +155,7 @@ final class WorldDiskCommand extends SimpleCommand {
         }
     }
 
-    private static String format(final long bytes) {
+    static String format(final long bytes) {
         if (bytes < 1024) return bytes + " B";
         final var units = new String[]{"KB", "MB", "GB", "TB", "PB"};
         var value = bytes / 1024d;

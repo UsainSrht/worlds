@@ -15,6 +15,7 @@ import io.papermc.paper.world.PaperWorldLoader;
 import io.papermc.paper.world.migration.WorldFolderMigration;
 import io.papermc.paper.world.saveddata.PaperWorldPDC;
 import net.kyori.adventure.key.Key;
+import net.minecraft.SharedConstants;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
 import net.minecraft.core.HolderLookup;
@@ -542,6 +543,11 @@ public final class SimpleVersionHandler extends VersionHandler {
     @Override
     public Set<FeatureFlag> getEnabledFeatures() {
         return PaperFeatureFlagProviderImpl.fromNms(MinecraftServer.getServer().getWorldData().enabledFeatures());
+    }
+
+    @Override
+    public int getDataVersion() {
+        return SharedConstants.getCurrentVersion().dataVersion().version();
     }
 
     @Override

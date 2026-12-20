@@ -66,6 +66,8 @@ public abstract class VersionHandler {
 
     public abstract Set<FeatureFlag> getEnabledFeatures();
 
+    public abstract int getDataVersion();
+
     public Optional<FoliaSupport> foliaSupport() {
         return Optional.ofNullable(foliaSupport);
     }

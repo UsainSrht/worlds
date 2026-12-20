@@ -92,6 +92,7 @@ public final class WorldOperationException extends RuntimeException {
         DELETE_REQUIRES_SCHEDULING("world.delete.disallowed"),
         REGENERATE_REQUIRES_SCHEDULING("world.regenerate.disallowed"),
         BACKUP_RESTORE_REQUIRES_SCHEDULING("world.backup.restore.disallowed"),
+        TRIM_REQUIRES_SCHEDULING("world.trim.disallowed"),
         UNLOAD_FAILED("world.unload.failed"),
         INTERNAL_ERROR("world.failure.internal");
 

@@ -36,7 +36,11 @@ public class SimpleBackupProvider implements BackupProvider {
 
     @Override
     public CompletableFuture<Backup> backup(final World world, @Nullable final String name) {
-        return CompletableFuture.supplyAsync(() -> createBackup(world.getWorldPath(), world, name));
+        return CompletableFuture.supplyAsync(() -> createBackup(world.getWorldPath(), world.key(), name));
+    }
+
+    Backup backupNow(final Key key, final Path worldDirectory, @Nullable final String name) {
+        return createBackup(worldDirectory, key, name);
     }
 
     @Override
@@ -134,15 +138,15 @@ public class SimpleBackupProvider implements BackupProvider {
         return resolveBackupFolder(key).resolve(name + ".zip");
     }
 
-    private Backup createBackup(final Path worldDirectory, final World world, @Nullable final String name) {
-        final var folder = resolveBackupFolder(world.key());
+    private Backup createBackup(final Path worldDirectory, final Key key, @Nullable final String name) {
+        final var folder = resolveBackupFolder(key);
         try {
             Files.createDirectories(folder);
         } catch (final IOException e) {
             throw new WorldOperationException(
                     WorldOperationException.Reason.BACKUP_DIRECTORY_FAILED,
                     e
-            ).key(world.key()).path(folder);
+            ).key(key).path(folder);
         }
         final var timestamp = FORMATTER.format(Instant.now());
         final var fileName = name != null ? name + ".zip" : findAvailableName(folder, timestamp);
@@ -169,7 +173,7 @@ public class SimpleBackupProvider implements BackupProvider {
             final var backup = name != null ? name : fileName.substring(0, fileName.length() - 4);
             throw new WorldOperationException(
                     WorldOperationException.Reason.BACKUP_WRITE_FAILED, e
-            ).key(world.key()).backup(backup).path(backupPath);
+            ).key(key).backup(backup).path(backupPath);
         }
         try {
             final var attrs = Files.readAttributes(backupPath, BasicFileAttributes.class);
@@ -179,13 +183,13 @@ public class SimpleBackupProvider implements BackupProvider {
                     attrs.creationTime().toInstant(),
                     attrs.size(),
                     backupPath,
-                    world.key()
+                    key
             );
         } catch (final IOException e) {
             throw new WorldOperationException(
                     WorldOperationException.Reason.BACKUP_READ_FAILED,
                     e
-            ).key(world.key()).path(backupPath);
+            ).key(key).path(backupPath);
         }
     }
 
