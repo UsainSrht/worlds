@@ -71,7 +71,7 @@ public final class TrimCli {
         final var debugFile = Path.of(outBase + "-debug.txt");
 
         final var levelDat = inferLevelDirectory(worldDir).resolve("level.dat");
-        final var spawnChunk = TrimScanner.readWorldSpawn(levelDat, key);
+        final var spawnChunk = TrimScanner.readWorldSpawn(levelDat, worldDir, key);
         final var effectiveThreads = threads > 0 ? threads : TrimResources.autoScanThreads(true);
 
         System.out.println("Worlds Trim CLI - SCAN");
@@ -130,16 +130,20 @@ public final class TrimCli {
             System.out.println("Sample unreadable chunks (" + scan.unreadable() + " total): " + scan.unreadableSamples());
         }
 
-        if (plan.table() != null) {
-            final var rendered = TrimMapRenderer.render(plan.table(), mapFile, fullMap);
-            if (rendered.written()) {
-                System.out.println("Map saved to: " + mapFile.toAbsolutePath()
-                        + (rendered.croppedOutliers() > 0 ? " (" + rendered.croppedOutliers() + " outlier chunks cropped)" : ""));
-            }
-        }
         if (collector != null) {
             collector.writeReport(debugFile, key, scan, options, dataVersion);
             System.out.println("Debug report saved to: " + debugFile.toAbsolutePath());
+        }
+        if (plan.table() != null) {
+            try {
+                final var rendered = TrimMapRenderer.render(plan.table(), mapFile, fullMap);
+                if (rendered.written()) {
+                    System.out.println("Map saved to: " + mapFile.toAbsolutePath()
+                            + (rendered.croppedOutliers() > 0 ? " (" + rendered.croppedOutliers() + " outlier chunks cropped)" : ""));
+                }
+            } catch (final IOException | RuntimeException | LinkageError e) {
+                System.err.println("Warning: Failed to render PNG map (plan file is unaffected): " + e.getMessage());
+            }
         }
     }
 
@@ -203,9 +207,9 @@ public final class TrimCli {
             }
         });
 
-        System.out.printf(Locale.ROOT, "%nDone! Removed %d chunks across %d regions (%d deleted, %d skipped modified), freed %s.%n",
+        System.out.printf(Locale.ROOT, "%nDone! Removed %d chunks across %d regions (%d deleted, %d skipped modified, %d skipped corrupt), freed %s.%n",
                 result.chunksRemoved(), result.regionsTouched(), result.regionsDeleted(),
-                result.regionsSkippedModified(), RegionWriter.formatBytes(result.bytesFreed()));
+                result.regionsSkippedModified(), result.regionsSkippedCorrupt(), RegionWriter.formatBytes(result.bytesFreed()));
     }
 
     private static Path inferLevelDirectory(final Path worldDir) {

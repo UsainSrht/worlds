@@ -165,4 +165,94 @@ class RegionTableTest {
         assertFalse(Files.exists(checkpoint)); // cleaned up on completion
         assertTrue(Files.exists(temp.resolve("final.plan")));
     }
+
+    @Test
+    void checkpointV2PreservesCustomNbtKeysAndStructureRefsAcrossResume() throws IOException {
+        final var dim = temp.resolve("resumableV2");
+        final var plainPayload = NbtBuilder.root().intTag("DataVersion", 5000).build();
+        writeRegion(dim.resolve("region"), "r.0.0.mca", Map.of(
+                RegionReader.index(0, 0), plainPayload,
+                RegionReader.index(31, 0), plainPayload
+        ));
+        writeRegion(dim.resolve("region"), "r.1.0.mca", Map.of(
+                RegionReader.index(0, 0), plainPayload,
+                RegionReader.index(2, 0), plainPayload
+        ));
+
+        final var mod0 = Files.getLastModifiedTime(dim.resolve("region/r.0.0.mca")).toMillis();
+        final var checkpoint = temp.resolve("v2.plan.part");
+        final var partial = new RegionTable();
+        final var r0 = partial.getOrCreate(0, 0, mod0);
+        // (0,0) in checkpoint was initially marked TRIM in Stage 1 because its protection is a custom direct NBT key
+        r0.setCategory(RegionReader.index(0, 0), TRIM);
+        // (31,0) is a built monument farm referencing monument start at (32,0) in region (1,0)
+        r0.setCategory(RegionReader.index(31, 0), BUILT);
+
+        final var bitsWord = new long[16];
+        bitsWord[0] = 1L; // index 0 in region (0,0)
+        final var state = new TrimPlanFile.CheckpointState(
+                Map.of("chunk:MyClaimKey", 1L),
+                Set.of(),
+                Map.of("chunk:MyClaimKey", Map.of(ChunkFacts.key(0, 0), bitsWord)),
+                Set.of(ChunkFacts.key(32, 0)),
+                Map.of(5000, 2L),
+                2L, 0L, 0L, true, 0L, true, 0L
+        );
+        TrimPlanFile.writeCheckpoint(checkpoint, "minecraft:overworld", 5141,
+                new TrimOptions(6000, 0, false), partial, 0, 0, state);
+
+        final var config = new TrimScanner.ScanConfig(2, 0, checkpoint, true, temp.resolve("v2.plan"), false);
+        final var scan = TrimScanner.scan(dim, temp.resolve("missing"), "minecraft:overworld",
+                null, new TrimOptions(6000, 0, false), 5141, TrimScanner.Progress.NONE, null, config);
+
+        // (0,0) promoted from TRIM -> PLUGIN via restored v2 checkpoint custom key!
+        assertEquals(PLUGIN, scan.plan().categoryAt(ChunkFacts.key(0, 0)));
+        assertEquals(1, scan.plan().customPluginKeys().get("chunk:MyClaimKey"));
+        // (32,0) promoted from TRIM -> MARGIN via restored structure start reference!
+        assertEquals(MARGIN, scan.plan().categoryAt(ChunkFacts.key(32, 0)));
+        // (34,0) trimmed normally
+        assertEquals(TRIM, scan.plan().categoryAt(ChunkFacts.key(34, 0)));
+    }
+
+    @Test
+    void interruptedTrimWithPlanBeforeRegionCommitStillTrimsEntitiesAndPoiOnResume() throws IOException {
+        final var dim = temp.resolve("crashResumeApply");
+        final var payload = NbtBuilder.root().intTag("DataVersion", 5000).build();
+        final var reg0 = writeRegion(dim.resolve("region"), "r.0.0.mca", Map.of(
+                RegionReader.index(0, 0), payload,
+                RegionReader.index(1, 0), payload
+        ));
+        final var ent0 = writeRegion(dim.resolve("entities"), "r.0.0.mca", Map.of(
+                RegionReader.index(0, 0), payload
+        ));
+        final var poi0 = writeRegion(dim.resolve("poi"), "r.0.0.mca", Map.of(
+                RegionReader.index(0, 0), payload
+        ));
+        final var mod0 = Files.getLastModifiedTime(reg0).toMillis();
+
+        final var table = new RegionTable();
+        final var d0 = table.getOrCreate(0, 0, mod0);
+        d0.setCategory(RegionReader.index(0, 0), TRIM);
+        d0.setCategory(RegionReader.index(1, 0), BUILT);
+
+        final var planPath = temp.resolve("resume.plan");
+        TrimPlanFile.write(planPath, "minecraft:overworld", 5141, TrimOptions.defaults(), Set.of(), table);
+        final var saved = TrimPlanFile.read(planPath);
+
+        // Simulate crash mid-triad: entities/r.0.0.mca already deleted and stale .trim.tmp left in region/,
+        // while region/r.0.0.mca has NOT yet been replaced (still has mod0!)
+        Files.delete(ent0);
+        Files.write(dim.resolve("region/r.0.0.mca.trim.tmp"), new byte[]{1, 2, 3});
+
+        final var result = RegionWriter.trimWithPlan(dim, saved, 2, RegionWriter.Progress.NONE);
+        assertEquals(0, result.regionsSkippedModified());
+        assertFalse(Files.exists(dim.resolve("region/r.0.0.mca.trim.tmp")));
+        assertFalse(Files.exists(ent0));
+        assertFalse(Files.exists(poi0)); // poi WAS trimmed on resume, not orphaned!
+        assertTrue(Files.exists(reg0));
+        try (final var reader = new RegionReader(reg0, 0, 0)) {
+            assertFalse(reader.has(RegionReader.index(0, 0)));
+            assertTrue(reader.has(RegionReader.index(1, 0)));
+        }
+    }
 }

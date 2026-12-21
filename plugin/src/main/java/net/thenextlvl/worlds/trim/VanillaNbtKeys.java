@@ -73,7 +73,7 @@ public final class VanillaNbtKeys {
      */
     public static final Set<String> ENTITY_KEYS = Set.of(
             "AbsorptionAmount", "acceleration_power", "active_effects", "ActiveEffects",
-            "Age", "AgeLocked", "age_locked", "Air", "alignment", "anchor_pos", "anger",
+            "age", "Age", "AgeLocked", "age_locked", "Air", "alignment", "anchor_pos", "anger",
             "anger_end_time", "AngerTime", "angry_at", "ArmorDropChances", "ArmorItems",
             "AssignProfessionWhenSpawned", "AttachFace", "attack", "AttackTick", "attributes", "Attributes",
             "background", "BatFlags", "beam_target", "billboard", "block_pos",
@@ -137,7 +137,7 @@ public final class VanillaNbtKeys {
             "sleeping_pos", "slot_drop_chances", "Small", "sound_variant", "SoundEvent",
             "spawn_item_after_ticks", "SpawningEntity", "SpellTicks",
             "Spigot.ticksLived", "start_interpolation", "state", "Steps",
-            "stew_effects", "StrayConversionTime", "Strength", "StunTick", "Tags", "Tame", "Tamed",
+            "stew_effects", "still_timeout", "StrayConversionTime", "Strength", "StunTick", "Tags", "Tame", "Tamed",
             "Target", "Team", "teleport_duration", "Temper", "text", "text_opacity", "Thrower",
             "ticks_since_last_hurt_by_mob", "TicksFrozen", "TicksSincePollination",
             "TileEntityData", "Time", "TimeInOverworld", "transformation",

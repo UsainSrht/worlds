@@ -326,4 +326,201 @@ class TrimScannerTest {
         ).build();
         assertTrue(ChunkFacts.readEntitiesStreaming(cursor, realPet, realPet.length).entityProtected());
     }
+
+    @Test
+    void protectsPre117EmbeddedEntitiesAndProtoChunkEntities() throws IOException {
+        final var dim = temp.resolve("pre117");
+        final var chunks = new HashMap<Integer, byte[]>();
+        // Pre-1.17 chunk: Level -> Entities with map-art item_frame, no entities/r.0.0.mca file
+        chunks.put(RegionReader.index(0, 0), NbtBuilder.root()
+                .intTag("DataVersion", 2586)
+                .compound("Level", level -> level
+                        .longTag("InhabitedTime", 10)
+                        .compounds("Entities", e -> e.string("id", "minecraft:item_frame")
+                                .compound("Item", i -> i.string("id", "minecraft:filled_map"))))
+                .build());
+        // Modern proto-chunk: root 'entities' with armor_stand
+        chunks.put(RegionReader.index(2, 0), NbtBuilder.root()
+                .intTag("DataVersion", 5000)
+                .string("status", "minecraft:features")
+                .compounds("entities", e -> e.string("id", "minecraft:armor_stand"))
+                .build());
+        // Untouched pre-1.17 chunk with only a wild cow -> TRIM
+        chunks.put(RegionReader.index(4, 0), NbtBuilder.root()
+                .intTag("DataVersion", 2586)
+                .compound("Level", level -> level
+                        .compounds("Entities", e -> e.string("id", "minecraft:cow")))
+                .build());
+        writeRegion(dim.resolve("region"), "r.0.0.mca", chunks);
+
+        final var scan = TrimScanner.scan(dim, temp.resolve("missing"), "minecraft:overworld",
+                null, new TrimOptions(6000, 0, false), CURRENT_VERSION, (d, t) -> {
+                });
+        assertEquals(TrimPlan.Category.ENTITY, scan.plan().categoryAt(ChunkFacts.key(0, 0)));
+        assertEquals(TrimPlan.Category.ENTITY, scan.plan().categoryAt(ChunkFacts.key(2, 0)));
+        assertEquals(TRIM, scan.plan().categoryAt(ChunkFacts.key(4, 0)));
+    }
+
+    @Test
+    void protectsShelvesRailsMinecartsPassengersTradedVillagersAnd264Keys() throws IOException {
+        final var cursor = new NbtCursor();
+
+        // 26.x shelf block entity & block suffix
+        final var shelfBe = NbtBuilder.root()
+                .intTag("DataVersion", 5000)
+                .compounds("block_entities", be -> be.string("id", "minecraft:shelf").byteTag("align_items_to_bottom", 0))
+                .build();
+        assertTrue(ChunkFacts.readStreaming(0, 0, 1, cursor, shelfBe, shelfBe.length, false).built());
+        assertTrue(ChunkFacts.isBuiltBlock("minecraft:oak_shelf"));
+        assertTrue(ChunkFacts.isBuiltBlock("minecraft:poplar_shelf"));
+
+        // Player-only rails and calibrated sculk sensor
+        for (final var block : List.of("powered_rail", "detector_rail", "activator_rail", "calibrated_sculk_sensor")) {
+            assertTrue(ChunkFacts.isBuiltBlock("minecraft:" + block), block);
+        }
+
+        // Rideable minecart & player-filled chest_minecart vs natural loot-table chest_minecart
+        final var rideableCart = NbtBuilder.root()
+                .compounds("Entities", e -> e.string("id", "minecraft:minecart"))
+                .build();
+        assertTrue(ChunkFacts.readEntitiesStreaming(cursor, rideableCart, rideableCart.length).entityProtected());
+
+        final var playerChestCart = NbtBuilder.root()
+                .compounds("Entities", e -> e.string("id", "minecraft:chest_minecart")
+                        .compounds("Items", item -> item.string("id", "minecraft:iron_ingot")))
+                .build();
+        assertTrue(ChunkFacts.readEntitiesStreaming(cursor, playerChestCart, playerChestCart.length).entityProtected());
+
+        final var mineshaftChestCart = NbtBuilder.root()
+                .compounds("Entities", e -> e.string("id", "minecraft:chest_minecart")
+                        .string("LootTable", "minecraft:chests/abandoned_mineshaft"))
+                .build();
+        assertFalse(ChunkFacts.readEntitiesStreaming(cursor, mineshaftChestCart, mineshaftChestCart.length).entityProtected());
+
+        // Recursive Passengers: wild chicken carrying a text_display hologram or named passenger
+        final var passengerHologram = NbtBuilder.root()
+                .compounds("Entities", e -> e.string("id", "minecraft:chicken")
+                        .compounds("Passengers", p -> p.string("id", "minecraft:text_display")))
+                .build();
+        assertTrue(ChunkFacts.readEntitiesStreaming(cursor, passengerHologram, passengerHologram.length).entityProtected());
+
+        // Traded villager (Xp > 0) vs untraded villager (Xp == 0)
+        final var tradedVillager = NbtBuilder.root()
+                .compounds("Entities", e -> e.string("id", "minecraft:villager").intTag("Xp", 12))
+                .build();
+        assertTrue(ChunkFacts.readEntitiesStreaming(cursor, tradedVillager, tradedVillager.length).entityProtected());
+
+        final var naturalVillager = NbtBuilder.root()
+                .compounds("Entities", e -> e.string("id", "minecraft:villager").intTag("Xp", 0))
+                .build();
+        assertFalse(ChunkFacts.readEntitiesStreaming(cursor, naturalVillager, naturalVillager.length).entityProtected());
+
+        // Minecraft 26.4 SulfurCube ("age") and HappyGhast ("still_timeout") must not false-positive as custom plugin keys
+        final var entities264 = NbtBuilder.root()
+                .compounds("Entities",
+                        e -> e.string("id", "minecraft:sulfur_cube").intTag("age", 40),
+                        e -> e.string("id", "minecraft:happy_ghast").intTag("still_timeout", 20))
+                .build();
+        assertTrue(ChunkFacts.readEntitiesStreaming(cursor, entities264, entities264.length).customKeys().isEmpty());
+    }
+
+    @Test
+    void protectsReferencedSpawnOverrideStructureStartsAndStructurePdc() throws IOException {
+        final var dim = temp.resolve("structures");
+        final var chunks = new HashMap<Integer, byte[]>();
+        // (0,0) untouched monument start chunk (6 chunks away from farm, margin = 0)
+        chunks.put(RegionReader.index(0, 0), NbtBuilder.root().intTag("DataVersion", 5000).build());
+        // (6,0) player guardian farm chunk referencing monument start at (0,0)
+        chunks.put(RegionReader.index(6, 0), NbtBuilder.root()
+                .intTag("DataVersion", 5000)
+                .compounds("block_entities", be -> be.string("id", "minecraft:beacon"))
+                .compound("structures", s -> s.compound("References",
+                        r -> r.longArrayValues("minecraft:monument", ChunkFacts.key(0, 0))))
+                .build());
+        // (10,0) untouched mineshaft start chunk (mineshaft has no spawnOverrides -> stays TRIM)
+        chunks.put(RegionReader.index(10, 0), NbtBuilder.root().intTag("DataVersion", 5000).build());
+        // (12,0) built chunk overlapping mineshaft reference to (10,0)
+        chunks.put(RegionReader.index(12, 0), NbtBuilder.root()
+                .intTag("DataVersion", 5000)
+                .compounds("block_entities", be -> be.string("id", "minecraft:beacon"))
+                .compound("structures", s -> s.compound("References",
+                        r -> r.longArrayValues("minecraft:mineshaft", ChunkFacts.key(10, 0))))
+                .build());
+        // (20,0) chunk with Bukkit GeneratedStructure PDC inside structures.starts
+        chunks.put(RegionReader.index(20, 0), NbtBuilder.root()
+                .intTag("DataVersion", 5000)
+                .compound("structures", s -> s.compound("starts",
+                        st -> st.compound("minecraft:swamp_hut",
+                                hut -> hut.string("id", "minecraft:swamp_hut")
+                                        .compound("StructureBukkitValues", pdc -> pdc.intTag("myplugin:claimed_hut", 1)))))
+                .build());
+        writeRegion(dim.resolve("region"), "r.0.0.mca", chunks);
+
+        final var scan = TrimScanner.scan(dim, temp.resolve("missing"), "minecraft:overworld",
+                null, new TrimOptions(6000, 0, false), CURRENT_VERSION, (d, t) -> {
+                });
+        final var plan = scan.plan();
+        assertEquals(TrimPlan.Category.MARGIN, plan.categoryAt(ChunkFacts.key(0, 0)));
+        assertEquals(BUILT, plan.categoryAt(ChunkFacts.key(6, 0)));
+        assertEquals(TRIM, plan.categoryAt(ChunkFacts.key(10, 0)));
+        assertEquals(BUILT, plan.categoryAt(ChunkFacts.key(12, 0)));
+        assertEquals(PLUGIN, plan.categoryAt(ChunkFacts.key(20, 0)));
+    }
+
+    @Test
+    void readsLegacyForcedChunksPaperLevelOverridesAndPlayerEnderPearls() throws IOException {
+        final var dim = temp.resolve("world/dimensions/minecraft/overworld");
+        final var playersDir = temp.resolve("world/players/data");
+        Files.createDirectories(dim.resolve("data/paper"));
+        Files.createDirectories(playersDir);
+
+        final var chunks = new HashMap<Integer, byte[]>();
+        for (final var x : List.of(1, 2, 3, 4, 5)) {
+            chunks.put(RegionReader.index(x, 0), NbtBuilder.root().intTag("DataVersion", 5000).build());
+        }
+        writeRegion(dim.resolve("region"), "r.0.0.mca", chunks);
+
+        // Legacy <= 1.21.4 data/chunks.dat Forced long[] on (1,0)
+        Files.write(dim.resolve("data/chunks.dat"), gzip(NbtBuilder.root()
+                .compound("data", d -> d.longArrayValues("Forced", ChunkFacts.key(1, 0)))
+                .build()));
+
+        // Pre-26.1 data/chunk_tickets.dat on (2,0)
+        Files.write(dim.resolve("data/chunk_tickets.dat"), gzip(NbtBuilder.root()
+                .compound("data", d -> d.compounds("tickets",
+                        t -> t.intArray("chunk_pos", 2, 0).string("type", "minecraft:forced")))
+                .build()));
+
+        // Global level.dat points to worlds:lobby, while data/paper/level_overrides.dat has overworld spawn at (3,0)
+        final var levelDat = temp.resolve("world/level.dat");
+        Files.write(levelDat, gzip(NbtBuilder.root()
+                .compound("Data", d -> d.compound("spawn",
+                        s -> s.string("dimension", "worlds:lobby").intArray("pos", 999, 64, 999)))
+                .build()));
+        Files.write(dim.resolve("data/paper/level_overrides.dat"), gzip(NbtBuilder.root()
+                .compound("data", d -> d.compound("spawn", s -> s.intArray("pos", 48, 64, 0)))
+                .build()));
+
+        // Player with active Ender Pearl stasis chamber at (4,0)
+        Files.write(playersDir.resolve("p1.dat"), gzip(NbtBuilder.root()
+                .string("Dimension", "minecraft:the_nether")
+                .doubles("Pos", 0.0, 64.0, 0.0)
+                .compounds("ender_pearls", p -> p
+                        .string("ender_pearl_dimension", "minecraft:overworld")
+                        .doubles("Pos", 68.5, 64.0, 4.5))
+                .build()));
+
+        final var spawn = TrimScanner.readWorldSpawn(levelDat, dim, "minecraft:overworld");
+        assertEquals(ChunkFacts.key(3, 0), spawn);
+
+        final var scan = TrimScanner.scan(dim, playersDir, "minecraft:overworld",
+                spawn, new TrimOptions(6000, 0, false), CURRENT_VERSION, (d, t) -> {
+                });
+        final var plan = scan.plan();
+        assertEquals(TrimPlan.Category.FORCED, plan.categoryAt(ChunkFacts.key(1, 0)));
+        assertEquals(TrimPlan.Category.FORCED, plan.categoryAt(ChunkFacts.key(2, 0)));
+        assertEquals(SPAWN, plan.categoryAt(ChunkFacts.key(3, 0)));
+        assertEquals(TrimPlan.Category.PLAYER, plan.categoryAt(ChunkFacts.key(4, 0)));
+        assertEquals(TRIM, plan.categoryAt(ChunkFacts.key(5, 0)));
+    }
 }

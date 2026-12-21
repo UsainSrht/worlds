@@ -139,5 +139,124 @@ class RegionWriterTest {
         assertTrue(Files.exists(temp.resolve("region/r.0.0.mca")));
         assertFalse(Files.exists(temp.resolve("entities/r.0.0.mca")));
         assertFalse(Files.exists(temp.resolve("poi/r.0.0.mca")));
+        assertEquals(0L, Files.size(temp.resolve("region/r.0.0.mca")) % 4096L);
+    }
+
+    @Test
+    void preservesLegacySpigot255SectorInlineOversizedChunkAndPadsTo4KiB() throws IOException {
+        // Generate > 1 MB incompressible payload (> 256 sectors of 4096 bytes) stored inline with header sector count = 255
+        final var rng = new java.util.Random(42L);
+        final var hugeRaw = new byte[1_100_000];
+        rng.nextBytes(hugeRaw);
+        final var hugeNbt = ByteBuffer.allocate(hugeRaw.length + 64);
+        final var prefix = NbtBuilder.root().intTag("DataVersion", 5000).build();
+        // Build valid NBT containing a >1MB byte array so both RegionReader and NbtCursor can parse it
+        final var baos = new ByteArrayOutputStream();
+        try (final var dos = new java.io.DataOutputStream(baos)) {
+            dos.writeByte(10);
+            dos.writeUTF("");
+            dos.writeByte(3);
+            dos.writeUTF("DataVersion");
+            dos.writeInt(5000);
+            dos.writeByte(7); // TAG_Byte_Array
+            dos.writeUTF("huge");
+            dos.writeInt(hugeRaw.length);
+            dos.write(hugeRaw);
+            dos.writeByte(0);
+        }
+        final var hugeChunkBytes = baos.toByteArray();
+        final var compressedHuge = deflate(hugeChunkBytes);
+        final var hugeSectors = (5 + compressedHuge.length + 4095) / 4096;
+        assertTrue(hugeSectors > 255);
+
+        final var smallCompressed = deflate(prefix);
+        final var offsets = ByteBuffer.allocate(4096);
+        final var timestamps = ByteBuffer.allocate(4096);
+        final var body = new ByteArrayOutputStream();
+
+        // Slot 0: legacy Spigot inline >255-sector kept chunk (header count = 255)
+        offsets.putInt(0, (2 << 8) | 255);
+        timestamps.putInt(0, 7777);
+        final var b0 = ByteBuffer.allocate(5 + compressedHuge.length);
+        b0.putInt(compressedHuge.length + 1).put((byte) 2).put(compressedHuge);
+        body.write(b0.array());
+        body.write(new byte[hugeSectors * 4096 - b0.capacity()]);
+
+        // Slot 1: trimmed chunk right after all hugeSectors
+        final var slot1Sector = 2 + hugeSectors;
+        offsets.putInt(4, (slot1Sector << 8) | 1);
+        timestamps.putInt(4, 8888);
+        final var b1 = ByteBuffer.allocate(5 + smallCompressed.length);
+        b1.putInt(smallCompressed.length + 1).put((byte) 2).put(smallCompressed);
+        body.write(b1.array());
+        body.write(new byte[4096 - b1.capacity()]);
+
+        // Slot 2: small kept chunk after slot 1
+        final var slot2Sector = slot1Sector + 1;
+        offsets.putInt(8, (slot2Sector << 8) | 1);
+        timestamps.putInt(8, 9999);
+        body.write(b1.array());
+        body.write(new byte[4096 - b1.capacity()]);
+
+        final var region = temp.resolve("r.0.0.mca");
+        Files.write(region, ByteBuffer.allocate(8192 + body.size())
+                .put(offsets.array()).put(timestamps.array()).put(body.toByteArray()).array());
+
+        final var result = RegionWriter.trimRegion(region, key -> key == ChunkFacts.key(1, 0));
+        assertEquals(1, result.chunksRemoved());
+        assertEquals(0L, Files.size(region) % 4096L);
+
+        try (final var reader = new RegionReader(region, 0, 0);
+             final var scratch = new RegionReader.Scratch()) {
+            assertTrue(reader.readDecompressed(0, scratch));
+            assertEquals(hugeChunkBytes.length, scratch.length());
+            assertFalse(reader.has(1));
+            assertTrue(reader.readDecompressed(2, scratch));
+            assertEquals(prefix.length, scratch.length());
+            assertEquals(9999, reader.timestamp(2));
+        }
+    }
+
+    @Test
+    void isolatesCorruptRegionTriadWithoutDesyncingEntitiesOrAbortingHealthyRegions() throws IOException {
+        final var payload = NbtBuilder.root().intTag("DataVersion", 1).build();
+
+        // Triad (0,0): corrupt kept chunk header at index 1 in region/r.0.0.mca + trimmable index 0 across all 3 folders
+        final var badRegion = writeRegion(temp.resolve("region"), "r.0.0.mca", 0, 0,
+                new Entry(RegionReader.index(0, 0), 2, false, 1, payload),
+                new Entry(RegionReader.index(1, 0), 2, false, 2, payload));
+        // Corrupt index 1's sector offset in region/r.0.0.mca so readRaw throws CorruptRegionException
+        final var rawBytes = Files.readAllBytes(badRegion);
+        ByteBuffer.wrap(rawBytes).putInt(RegionReader.index(1, 0) * 4, (9999 << 8) | 1);
+        Files.write(badRegion, rawBytes);
+        final var ent0 = writeRegion(temp.resolve("entities"), "r.0.0.mca", 0, 0,
+                new Entry(RegionReader.index(0, 0), 2, false, 1, payload));
+        final var poi0 = writeRegion(temp.resolve("poi"), "r.0.0.mca", 0, 0,
+                new Entry(RegionReader.index(0, 0), 2, false, 1, payload));
+
+        // Triad (1,0): healthy across all 3 folders
+        writeRegion(temp.resolve("region"), "r.1.0.mca", 1, 0,
+                new Entry(RegionReader.index(0, 0), 2, false, 1, payload),
+                new Entry(RegionReader.index(1, 0), 2, false, 2, payload));
+        writeRegion(temp.resolve("entities"), "r.1.0.mca", 1, 0,
+                new Entry(RegionReader.index(0, 0), 2, false, 1, payload));
+        writeRegion(temp.resolve("poi"), "r.1.0.mca", 1, 0,
+                new Entry(RegionReader.index(0, 0), 2, false, 1, payload));
+
+        final var trimTargets = Set.of(ChunkFacts.key(0, 0), ChunkFacts.key(32, 0));
+        final var result = RegionWriter.trimDimension(temp, trimTargets::contains, 2, RegionWriter.Progress.NONE);
+
+        // Corrupt triad (0,0) skipped atomically: entities/r.0.0.mca and poi/r.0.0.mca NOT desynced!
+        assertEquals(1, result.regionsSkippedCorrupt());
+        assertTrue(Files.exists(badRegion));
+        assertTrue(Files.exists(ent0));
+        assertTrue(Files.exists(poi0));
+
+        // Healthy triad (1,0) trimmed cleanly across all 3 folders
+        assertEquals(3, result.regionsTouched());
+        assertEquals(2, result.regionsDeleted());
+        assertTrue(Files.exists(temp.resolve("region/r.1.0.mca")));
+        assertFalse(Files.exists(temp.resolve("entities/r.1.0.mca")));
+        assertFalse(Files.exists(temp.resolve("poi/r.1.0.mca")));
     }
 }

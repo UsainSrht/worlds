@@ -126,6 +126,10 @@ public final class RegionTable {
         return regions.get(ChunkFacts.key(regionX, regionZ));
     }
 
+    public @Nullable RegionData getByKey(final long regionKey) {
+        return regions.get(regionKey);
+    }
+
     public boolean containsRegion(final int regionX, final int regionZ) {
         return regions.containsKey(ChunkFacts.key(regionX, regionZ));
     }

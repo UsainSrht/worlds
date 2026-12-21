@@ -206,6 +206,19 @@ public record TrimPlan(Map<Long, Category> categories, Map<Category, Integer> co
             grown.forEach(key -> categories.put(key, Category.MARGIN));
         }
 
+        // keep spawn-override structure start chunks referenced by player-kept chunks so structure farms keep working
+        for (final var chunk : chunks) {
+            if (chunk.structureRefs().length == 0) continue;
+            final var cat = categories.get(chunk.key());
+            if (cat != null && cat.kept() && cat != Category.CURRENT && cat != Category.MARGIN && cat != Category.UNREADABLE) {
+                for (final var refKey : chunk.structureRefs()) {
+                    if (categories.get(refKey) == Category.TRIM) {
+                        categories.put(refKey, Category.MARGIN);
+                    }
+                }
+            }
+        }
+
         final var counts = new EnumMap<Category, Integer>(Category.class);
         categories.values().forEach(category -> counts.merge(category, 1, Integer::sum));
 
@@ -264,7 +277,7 @@ public record TrimPlan(Map<Long, Category> categories, Map<Category, Integer> co
         if (players.contains(key)) return Category.PLAYER;
         if (chunk.built()) return Category.BUILT;
         if (hasPlugin) return Category.PLUGIN;
-        if (entityProtected.contains(key)) return Category.ENTITY;
+        if (chunk.entityProtected() || entityProtected.contains(key)) return Category.ENTITY;
         if (poiProtected.contains(key)) return Category.POI;
         return Category.TRIM;
     }

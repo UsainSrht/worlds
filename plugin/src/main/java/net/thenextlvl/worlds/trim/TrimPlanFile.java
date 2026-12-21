@@ -34,6 +34,7 @@ public final class TrimPlanFile {
     private static final int PLAN_MAGIC = 0x5754524D; // "WTRM"
     private static final int CHECKPOINT_MAGIC = 0x57434B50; // "WCKP"
     private static final int FORMAT_VERSION = 1;
+    private static final int CHECKPOINT_VERSION = 2;
 
     private TrimPlanFile() {
     }
@@ -141,9 +142,38 @@ public final class TrimPlanFile {
         }
     }
 
+    /**
+     * Auxiliary scan state persisted alongside {@link RegionTable} in v2 checkpoints so {@code --resume}
+     * preserves custom direct NBT key protections, structure start references, histograms, and warnings.
+     */
+    public record CheckpointState(Map<String, Long> customKeyCounts,
+                                  Set<String> ignoredKeys,
+                                  Map<String, Map<Long, long[]>> customKeyRegionBits,
+                                  Set<Long> protectedStructureStarts,
+                                  Map<Integer, Long> dataVersions,
+                                  long readableCount,
+                                  long nonZeroInhabited,
+                                  long reachedInhabited,
+                                  boolean firstInhabitedSet,
+                                  long firstInhabited,
+                                  boolean allSameInhabited,
+                                  long unreadableCount) {
+        public static final CheckpointState EMPTY = new CheckpointState(
+                Map.of(), Set.of(), Map.of(), Set.of(), Map.of(),
+                0L, 0L, 0L, false, 0L, true, 0L
+        );
+    }
+
     public static void writeCheckpoint(final Path checkpoint, final String worldKey, final int dataVersion,
                                        final TrimOptions options, final RegionTable table,
                                        final long totalBytes, final long totalSectors) throws IOException {
+        writeCheckpoint(checkpoint, worldKey, dataVersion, options, table, totalBytes, totalSectors, CheckpointState.EMPTY);
+    }
+
+    public static void writeCheckpoint(final Path checkpoint, final String worldKey, final int dataVersion,
+                                       final TrimOptions options, final RegionTable table,
+                                       final long totalBytes, final long totalSectors,
+                                       final CheckpointState state) throws IOException {
         if (checkpoint.getParent() != null) Files.createDirectories(checkpoint.getParent());
         final var temp = checkpoint.resolveSibling(checkpoint.getFileName() + ".tmp");
         final var snapshot = new ArrayList<Map.Entry<Long, RegionTable.RegionData>>(table.regionCount());
@@ -151,7 +181,7 @@ public final class TrimPlanFile {
 
         try (final var out = new DataOutputStream(new BufferedOutputStream(new GZIPOutputStream(Files.newOutputStream(temp))))) {
             out.writeInt(CHECKPOINT_MAGIC);
-            out.writeInt(FORMAT_VERSION);
+            out.writeInt(CHECKPOINT_VERSION);
             out.writeUTF(worldKey);
             out.writeInt(dataVersion);
             out.writeLong(options.inhabitedTicks());
@@ -168,6 +198,44 @@ public final class TrimPlanFile {
                 out.writeLong(data.lastModified());
                 out.write(data.rawCategories());
             }
+
+            // v2 auxiliary scan state
+            out.writeInt(state.customKeyCounts().size());
+            for (final var e : state.customKeyCounts().entrySet()) {
+                out.writeUTF(e.getKey());
+                out.writeLong(e.getValue());
+            }
+            out.writeInt(state.ignoredKeys().size());
+            for (final var k : state.ignoredKeys()) out.writeUTF(k);
+
+            out.writeInt(state.customKeyRegionBits().size());
+            for (final var e : state.customKeyRegionBits().entrySet()) {
+                out.writeUTF(e.getKey());
+                final var regionMap = e.getValue();
+                out.writeInt(regionMap.size());
+                for (final var re : regionMap.entrySet()) {
+                    out.writeLong(re.getKey());
+                    final var words = re.getValue();
+                    for (var w = 0; w < 16; w++) out.writeLong(words[w]);
+                }
+            }
+
+            out.writeInt(state.protectedStructureStarts().size());
+            for (final var s : state.protectedStructureStarts()) out.writeLong(s);
+
+            out.writeInt(state.dataVersions().size());
+            for (final var e : state.dataVersions().entrySet()) {
+                out.writeInt(e.getKey());
+                out.writeLong(e.getValue());
+            }
+
+            out.writeLong(state.readableCount());
+            out.writeLong(state.nonZeroInhabited());
+            out.writeLong(state.reachedInhabited());
+            out.writeBoolean(state.firstInhabitedSet());
+            out.writeLong(state.firstInhabited());
+            out.writeBoolean(state.allSameInhabited());
+            out.writeLong(state.unreadableCount());
         } catch (final IOException | RuntimeException e) {
             try {
                 Files.deleteIfExists(temp);
@@ -180,7 +248,12 @@ public final class TrimPlanFile {
     }
 
     public record LoadedCheckpoint(String worldKey, int dataVersion, TrimOptions options,
-                                   int regionsLoaded, long totalBytes, long totalSectors) {
+                                   int regionsLoaded, long totalBytes, long totalSectors,
+                                   CheckpointState state) {
+        public LoadedCheckpoint(final String worldKey, final int dataVersion, final TrimOptions options,
+                                final int regionsLoaded, final long totalBytes, final long totalSectors) {
+            this(worldKey, dataVersion, options, regionsLoaded, totalBytes, totalSectors, CheckpointState.EMPTY);
+        }
     }
 
     public static LoadedCheckpoint loadCheckpoint(final Path checkpoint, final RegionTable target) throws IOException {
@@ -188,7 +261,9 @@ public final class TrimPlanFile {
             final var magic = in.readInt();
             if (magic != CHECKPOINT_MAGIC) throw new IOException("Invalid checkpoint magic: " + Integer.toHexString(magic));
             final var version = in.readInt();
-            if (version != FORMAT_VERSION) throw new IOException("Unsupported checkpoint version: " + version);
+            if (version != FORMAT_VERSION && version != CHECKPOINT_VERSION) {
+                throw new IOException("Unsupported checkpoint version: " + version);
+            }
             final var worldKey = in.readUTF();
             final var dataVersion = in.readInt();
             final var inhabitedTicks = in.readLong();
@@ -205,8 +280,57 @@ public final class TrimPlanFile {
                 in.readFully(cats);
                 target.put(rx, rz, new RegionTable.RegionData(cats, lastMod));
             }
+            if (version == FORMAT_VERSION) {
+                return new LoadedCheckpoint(worldKey, dataVersion, new TrimOptions(inhabitedTicks, margin, all),
+                        count, totalBytes, totalSectors, CheckpointState.EMPTY);
+            }
+
+            final var keyCountSize = in.readInt();
+            final var customKeyCounts = new HashMap<String, Long>(keyCountSize * 2 + 1);
+            for (var i = 0; i < keyCountSize; i++) customKeyCounts.put(in.readUTF(), in.readLong());
+
+            final var ignoredSize = in.readInt();
+            final var ignoredKeys = new TreeSet<String>();
+            for (var i = 0; i < ignoredSize; i++) ignoredKeys.add(in.readUTF());
+
+            final var bitsKeySize = in.readInt();
+            final var customKeyRegionBits = new HashMap<String, Map<Long, long[]>>(bitsKeySize * 2 + 1);
+            for (var i = 0; i < bitsKeySize; i++) {
+                final var key = in.readUTF();
+                final var regSize = in.readInt();
+                final var regMap = new HashMap<Long, long[]>(regSize * 2 + 1);
+                for (var r = 0; r < regSize; r++) {
+                    final var rkey = in.readLong();
+                    final var words = new long[16];
+                    for (var w = 0; w < 16; w++) words[w] = in.readLong();
+                    regMap.put(rkey, words);
+                }
+                customKeyRegionBits.put(key, regMap);
+            }
+
+            final var startsSize = in.readInt();
+            final var protectedStarts = new java.util.HashSet<Long>(startsSize * 2 + 1);
+            for (var i = 0; i < startsSize; i++) protectedStarts.add(in.readLong());
+
+            final var dvSize = in.readInt();
+            final var dataVersions = new HashMap<Integer, Long>(dvSize * 2 + 1);
+            for (var i = 0; i < dvSize; i++) dataVersions.put(in.readInt(), in.readLong());
+
+            final var readableCount = in.readLong();
+            final var nonZeroInhabited = in.readLong();
+            final var reachedInhabited = in.readLong();
+            final var firstInhabitedSet = in.readBoolean();
+            final var firstInhabited = in.readLong();
+            final var allSameInhabited = in.readBoolean();
+            final var unreadableCount = in.readLong();
+
+            final var state = new CheckpointState(
+                    customKeyCounts, ignoredKeys, customKeyRegionBits, protectedStarts, dataVersions,
+                    readableCount, nonZeroInhabited, reachedInhabited,
+                    firstInhabitedSet, firstInhabited, allSameInhabited, unreadableCount
+            );
             return new LoadedCheckpoint(worldKey, dataVersion, new TrimOptions(inhabitedTicks, margin, all),
-                    count, totalBytes, totalSectors);
+                    count, totalBytes, totalSectors, state);
         }
     }
 

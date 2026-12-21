@@ -18,6 +18,12 @@ final class NbtBuilder {
         return builder;
     }
 
+    NbtBuilder byteTag(final String name, final int value) throws IOException {
+        header(1, name);
+        out.writeByte(value);
+        return this;
+    }
+
     NbtBuilder intTag(final String name, final int value) throws IOException {
         header(3, name);
         out.writeInt(value);
@@ -40,6 +46,13 @@ final class NbtBuilder {
         header(12, name);
         out.writeInt(length);
         for (var i = 0; i < length; i++) out.writeLong(i);
+        return this;
+    }
+
+    NbtBuilder longArrayValues(final String name, final long... values) throws IOException {
+        header(12, name);
+        out.writeInt(values.length);
+        for (final var value : values) out.writeLong(value);
         return this;
     }
 

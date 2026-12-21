@@ -420,6 +420,10 @@ final class WorldTrimCommand extends SimpleCommand {
             if (throwable != null) {
                 CommandFailureHandler.handle(plugin, sender, throwable, placeholder);
             } else if (result instanceof final RegionWriter.Result r) {
+                if (r.regionsSkippedCorrupt() > 0) {
+                    plugin.getComponentLogger().warn("Skipped {} region triad(s) with corrupt chunk headers while trimming {} (left untouched)",
+                            r.regionsSkippedCorrupt(), key);
+                }
                 plugin.bundle().sendMessage(sender, "world.trim.applied",
                         placeholder,
                         Placeholder.parsed("chunks", String.valueOf(r.chunksRemoved())),

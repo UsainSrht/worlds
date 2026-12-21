@@ -158,8 +158,9 @@ public class SimpleBackupProvider implements BackupProvider {
             final var store = Files.getFileStore(folder);
             final var usable = store.getUsableSpace();
             final var estimated = estimateDirectorySize(worldDirectory);
-            // require at least half the uncompressed size (zip typically compresses ~30-60%) plus 256 MB headroom
-            final var required = (estimated / 2) + (256L * 1024L * 1024L);
+            // Anvil .mca/.mcc/.dat files are already zlib/LZ4/gzip compressed and shrink by only ~1-5% inside a zip,
+            // so require 90% of the raw directory size plus 256 MB headroom to prevent disk-full outages on large worlds
+            final var required = (estimated * 9L / 10L) + (256L * 1024L * 1024L);
             if (usable > 0 && usable < required) {
                 throw new WorldOperationException(
                         WorldOperationException.Reason.BACKUP_WRITE_FAILED,

@@ -9,12 +9,18 @@ import java.io.Closeable;
 import java.io.DataInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
+import java.net.URL;
+import java.net.URLClassLoader;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.util.Arrays;
+import java.util.stream.Stream;
 import java.util.zip.DataFormatException;
 import java.util.zip.GZIPInputStream;
 import java.util.zip.Inflater;
@@ -32,6 +38,19 @@ public final class RegionReader implements Closeable {
     static final int SECTOR_BYTES = 4096;
     static final int EXTERNAL_FLAG = 128;
     private static final int MAX_CHUNK_BYTES = 64 * 1024 * 1024;
+
+    /**
+     * Indicates structural or stream corruption inside a source region file (as opposed to a target disk write error).
+     */
+    public static final class CorruptRegionException extends IOException {
+        public CorruptRegionException(final String message) {
+            super(message);
+        }
+
+        public CorruptRegionException(final String message, final Throwable cause) {
+            super(message, cause);
+        }
+    }
 
     private final Path path;
     private final int regionX;
@@ -179,18 +198,21 @@ public final class RegionReader implements Closeable {
         final var sector = offset >>> 8;
         final var count = offset & 0xFF;
         final var start = (long) sector * SECTOR_BYTES;
-        if (sector < 2 || count == 0 || start + 5 > fileSize || (long) (sector + count) * SECTOR_BYTES > fileSize + SECTOR_BYTES)
-            throw new IOException("Chunk offset out of bounds");
+        if (sector < 2 || count == 0 || start + 5 > fileSize)
+            throw new CorruptRegionException("Chunk offset out of bounds");
 
         final var headerBuf = ByteBuffer.allocate(5);
         readFully(channel, headerBuf, start);
         headerBuf.flip();
         final var length = headerBuf.getInt();
         final var compressionByte = headerBuf.get() & 0xFF;
-        if (length < 1 || length > count * SECTOR_BYTES || start + 4 + length > fileSize)
-            throw new IOException("Invalid chunk length " + length);
+        final var effectiveCount = effectiveSectorCount(count, length);
+        if (length < 1 || length > MAX_CHUNK_BYTES || length > (long) effectiveCount * SECTOR_BYTES
+                || start + 4L + length > fileSize
+                || (long) (sector + effectiveCount) * SECTOR_BYTES > fileSize + SECTOR_BYTES)
+            throw new CorruptRegionException("Invalid chunk length " + length);
         final var external = (compressionByte & EXTERNAL_FLAG) != 0;
-        if (!external && length == 1) throw new IOException("Chunk is empty");
+        if (!external && length == 1) throw new CorruptRegionException("Chunk is empty");
 
         final var data = new byte[length - 1];
         if (data.length > 0) readFully(channel, ByteBuffer.wrap(data), start + 5);
@@ -208,8 +230,8 @@ public final class RegionReader implements Closeable {
         final var sector = offset >>> 8;
         final var count = offset & 0xFF;
         final var start = (long) sector * SECTOR_BYTES;
-        if (sector < 2 || count == 0 || start + 5 > fileSize || (long) (sector + count) * SECTOR_BYTES > fileSize + SECTOR_BYTES)
-            throw new IOException("Chunk offset out of bounds");
+        if (sector < 2 || count == 0 || start + 5 > fileSize)
+            throw new CorruptRegionException("Chunk offset out of bounds");
 
         final var headerBuf = ByteBuffer.wrap(scratch.header);
         headerBuf.clear();
@@ -217,18 +239,23 @@ public final class RegionReader implements Closeable {
         headerBuf.flip();
         final var length = headerBuf.getInt();
         var compression = headerBuf.get() & 0xFF;
-        if (length < 1 || length > count * SECTOR_BYTES || start + 4 + length > fileSize)
-            throw new IOException("Invalid chunk length " + length);
+        final var effectiveCount = effectiveSectorCount(count, length);
+        if (length < 1 || length > MAX_CHUNK_BYTES || length > (long) effectiveCount * SECTOR_BYTES
+                || start + 4L + length > fileSize
+                || (long) (sector + effectiveCount) * SECTOR_BYTES > fileSize + SECTOR_BYTES)
+            throw new CorruptRegionException("Invalid chunk length " + length);
         final var external = (compression & EXTERNAL_FLAG) != 0;
         compression &= ~EXTERNAL_FLAG;
-        if (!external && length == 1) throw new IOException("Chunk is empty");
+        if (!external && length == 1) throw new CorruptRegionException("Chunk is empty");
 
         final byte[] raw;
         final int rawLength;
         if (external) {
             final var externalFile = externalFile(index);
+            if (!Files.isRegularFile(externalFile))
+                throw new CorruptRegionException("Missing external chunk file " + externalFile.getFileName());
             final var size = Files.size(externalFile);
-            if (size > MAX_CHUNK_BYTES) throw new IOException("External chunk is too large");
+            if (size > MAX_CHUNK_BYTES) throw new CorruptRegionException("External chunk is too large");
             raw = Files.readAllBytes(externalFile);
             rawLength = raw.length;
         } else {
@@ -242,16 +269,27 @@ public final class RegionReader implements Closeable {
         switch (compression) {
             case 2 -> inflate(raw, rawLength, scratch);
             case 3 -> {
-                if (rawLength > MAX_CHUNK_BYTES) throw new IOException("Chunk is too large");
+                if (rawLength > MAX_CHUNK_BYTES) throw new CorruptRegionException("Chunk is too large");
                 scratch.ensureDecompressed(rawLength);
                 System.arraycopy(raw, 0, scratch.decompressed, 0, rawLength);
                 scratch.decompressedLength = rawLength;
             }
             case 1 -> readAll(new GZIPInputStream(new ByteArrayInputStream(raw, 0, rawLength)), scratch);
-            case 4 -> readAll(lz4(new ByteArrayInputStream(raw, 0, rawLength)), scratch);
-            default -> throw new IOException("Unsupported compression type " + compression);
+            case 4 -> readAll(lz4(new ByteArrayInputStream(raw, 0, rawLength), path), scratch);
+            default -> throw new CorruptRegionException("Unsupported compression type " + compression);
         }
         return true;
+    }
+
+    /**
+     * Spigot legacy oversized chunk compatibility: when the 1-byte header sector count is maxed at 255,
+     * the real inline sector count is derived from the 4-byte chunk length prefix (matching Paper's RegionFile).
+     */
+    private static int effectiveSectorCount(final int headerCount, final int length) {
+        if (headerCount == 255 && length > 255 * SECTOR_BYTES - 4 && length <= MAX_CHUNK_BYTES) {
+            return (int) (((long) length + 4 + SECTOR_BYTES - 1) / SECTOR_BYTES);
+        }
+        return headerCount;
     }
 
     /**
@@ -267,12 +305,14 @@ public final class RegionReader implements Closeable {
         final InputStream raw;
         if (external) {
             final var externalFile = externalFile(index);
-            if (Files.size(externalFile) > MAX_CHUNK_BYTES) throw new IOException("External chunk is too large");
+            if (!Files.isRegularFile(externalFile))
+                throw new CorruptRegionException("Missing external chunk file " + externalFile.getFileName());
+            if (Files.size(externalFile) > MAX_CHUNK_BYTES) throw new CorruptRegionException("External chunk is too large");
             raw = new ByteArrayInputStream(Files.readAllBytes(externalFile));
         } else {
             raw = new ByteArrayInputStream(rawChunk.data());
         }
-        return new DataInputStream(new BufferedInputStream(decompress(compression, raw), 8192));
+        return new DataInputStream(new BufferedInputStream(decompress(compression, raw, path), 8192));
     }
 
     public Path externalFile(final int index) {
@@ -288,18 +328,18 @@ public final class RegionReader implements Closeable {
         var total = 0;
         try {
             while (!inflater.finished()) {
-                if (total >= MAX_CHUNK_BYTES) throw new IOException("Chunk is too large");
+                if (total >= MAX_CHUNK_BYTES) throw new CorruptRegionException("Chunk is too large");
                 if (total == scratch.decompressed.length) scratch.ensureDecompressed(total + 1);
                 final var produced = inflater.inflate(scratch.decompressed, total, scratch.decompressed.length - total);
                 total += produced;
                 if (produced == 0 && !inflater.finished()) {
                     if (inflater.needsInput() || inflater.needsDictionary())
-                        throw new IOException("Truncated or invalid zlib stream");
+                        throw new CorruptRegionException("Truncated or invalid zlib stream");
                     scratch.ensureDecompressed(total + 1);
                 }
             }
         } catch (final DataFormatException e) {
-            throw new IOException("Invalid zlib chunk data", e);
+            throw new CorruptRegionException("Invalid zlib chunk data", e);
         }
         scratch.decompressedLength = total;
     }
@@ -308,7 +348,7 @@ public final class RegionReader implements Closeable {
         try (stream) {
             var total = 0;
             while (true) {
-                if (total >= MAX_CHUNK_BYTES) throw new IOException("Chunk is too large");
+                if (total >= MAX_CHUNK_BYTES) throw new CorruptRegionException("Chunk is too large");
                 if (total == scratch.decompressed.length) scratch.ensureDecompressed(total + 1);
                 final var read = stream.read(scratch.decompressed, total, scratch.decompressed.length - total);
                 if (read == -1) break;
@@ -321,29 +361,98 @@ public final class RegionReader implements Closeable {
     private static void readFully(final FileChannel channel, final ByteBuffer target, long position) throws IOException {
         while (target.hasRemaining()) {
             final var read = channel.read(target, position);
-            if (read == -1) throw new IOException("Unexpected end of region file");
+            if (read == -1) throw new CorruptRegionException("Unexpected end of region file");
             position += read;
         }
     }
 
-    private static InputStream decompress(final int compression, final InputStream raw) throws IOException {
+    private static InputStream decompress(final int compression, final InputStream raw, final Path contextPath) throws IOException {
         return switch (compression) {
             case 1 -> new GZIPInputStream(raw);
             case 2 -> new InflaterInputStream(raw);
             case 3 -> raw;
-            case 4 -> lz4(raw);
-            default -> throw new IOException("Unsupported compression type " + compression);
+            case 4 -> lz4(raw, contextPath);
+            default -> throw new CorruptRegionException("Unsupported compression type " + compression);
         };
     }
 
-    // lz4-java ships with the server, but is not part of the API we compile against
-    private static InputStream lz4(final InputStream raw) throws IOException {
-        try {
-            final var type = Class.forName("net.jpountz.lz4.LZ4BlockInputStream");
-            return (InputStream) type.getConstructor(InputStream.class).newInstance(raw);
-        } catch (final ReflectiveOperationException | LinkageError e) {
-            throw new IOException("LZ4 is not available", e);
+    private static volatile @Nullable MethodHandle lz4Constructor;
+    private static volatile boolean lz4Searched;
+    private static final Object LZ4_LOCK = new Object();
+
+    // lz4-java ships with Paper (libraries/at/yawk/lz4/lz4-java/...), cached once and auto-discovered in standalone CLI mode
+    private static InputStream lz4(final InputStream raw, final @Nullable Path contextPath) throws IOException {
+        var ctor = lz4Constructor;
+        if (ctor == null) {
+            ctor = resolveLz4Constructor(contextPath);
+            if (ctor == null) {
+                throw new IOException("LZ4 is not available (add Paper's libraries/at/yawk/lz4/lz4-java jar to -cp)");
+            }
         }
+        try {
+            return (InputStream) ctor.invoke(raw);
+        } catch (final IOException | RuntimeException | Error e) {
+            throw e;
+        } catch (final Throwable t) {
+            throw new IOException("Failed to initialize LZ4 stream", t);
+        }
+    }
+
+    private static @Nullable MethodHandle resolveLz4Constructor(final @Nullable Path contextPath) {
+        synchronized (LZ4_LOCK) {
+            if (lz4Constructor != null) return lz4Constructor;
+            try {
+                final var type = Class.forName("net.jpountz.lz4.LZ4BlockInputStream");
+                final var handle = MethodHandles.publicLookup()
+                        .findConstructor(type, MethodType.methodType(void.class, InputStream.class));
+                lz4Constructor = handle;
+                return handle;
+            } catch (final ReflectiveOperationException | LinkageError ignored) {
+            }
+            if (lz4Searched) return null;
+            lz4Searched = true;
+            final var jar = findPaperLz4Jar(contextPath);
+            if (jar == null) return null;
+            try {
+                final var loader = new URLClassLoader(new URL[]{jar.toUri().toURL()}, RegionReader.class.getClassLoader());
+                final var type = Class.forName("net.jpountz.lz4.LZ4BlockInputStream", true, loader);
+                final var handle = MethodHandles.publicLookup()
+                        .findConstructor(type, MethodType.methodType(void.class, InputStream.class));
+                lz4Constructor = handle;
+                return handle;
+            } catch (final IOException | ReflectiveOperationException | LinkageError ignored) {
+                return null;
+            }
+        }
+    }
+
+    private static @Nullable Path findPaperLz4Jar(final @Nullable Path contextPath) {
+        final var roots = new java.util.LinkedHashSet<Path>();
+        roots.add(Path.of("").toAbsolutePath().normalize());
+        if (contextPath != null) {
+            var p = contextPath.toAbsolutePath().normalize().getParent();
+            for (var depth = 0; depth < 6 && p != null; depth++, p = p.getParent()) {
+                roots.add(p);
+            }
+        }
+        for (final var root : roots) {
+            for (final var rel : new String[]{"libraries/at/yawk/lz4/lz4-java", "libraries/org/lz4/lz4-java"}) {
+                final var dir = root.resolve(rel);
+                if (!Files.isDirectory(dir)) continue;
+                try (final Stream<Path> walk = Files.walk(dir, 3)) {
+                    final var found = walk.filter(Files::isRegularFile)
+                            .filter(f -> {
+                                final var n = f.getFileName().toString();
+                                return n.startsWith("lz4-java-") && n.endsWith(".jar")
+                                        && !n.endsWith("-sources.jar") && !n.endsWith("-javadoc.jar");
+                            })
+                            .findFirst();
+                    if (found.isPresent()) return found.get();
+                } catch (final IOException ignored) {
+                }
+            }
+        }
+        return null;
     }
 
     @Override

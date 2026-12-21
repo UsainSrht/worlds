@@ -206,7 +206,7 @@ final class SimpleOperationScheduler implements OperationScheduler {
             } else {
                 final var levelDir = plugin.getServer().getLevelDirectory();
                 final var playerData = TrimScanner.resolvePlayerData(levelDir);
-                final var spawnChunk = TrimScanner.readWorldSpawn(levelDir.resolve("level.dat"), trim.key().asString());
+                final var spawnChunk = TrimScanner.readWorldSpawn(levelDir.resolve("level.dat"), worldDir, trim.key().asString());
                 final var options = new TrimOptions(trim.inhabitedTicks(), trim.margin(), trim.all());
                 plugin.getComponentLogger().info("Scanning {} for scheduled trim...", trim.key());
                 final var scanStart = System.nanoTime();
@@ -250,9 +250,9 @@ final class SimpleOperationScheduler implements OperationScheduler {
                 });
             }
             plugin.getComponentLogger().info(
-                    "Trimmed {}: removed {} chunks across {} regions ({} deleted, {} skipped modified), freed {}",
+                    "Trimmed {}: removed {} chunks across {} regions ({} deleted, {} skipped modified, {} skipped corrupt), freed {}",
                     trim.key(), result.chunksRemoved(), result.regionsTouched(), result.regionsDeleted(),
-                    result.regionsSkippedModified(), RegionWriter.formatBytes(result.bytesFreed())
+                    result.regionsSkippedModified(), result.regionsSkippedCorrupt(), RegionWriter.formatBytes(result.bytesFreed())
             );
         } catch (final Exception e) {
             plugin.getComponentLogger().error("Failed to run scheduled trim for {}", trim.key(), e);
